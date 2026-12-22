@@ -1,66 +1,91 @@
 /**
  * User Model for Tomato Live Backend
  * Manages customer, restaurant, rider, and admin accounts.
- * Uses Mongoose for MongoDB interaction.
  * @module models/User.model
  */
 
-const mongoose = require("mongoose");
-const { Schema } = mongoose;
+import mongoose from "mongoose";
+
+const { Schema, model } = mongoose;
 
 /**
- * User roles enum
- * @enum {string}
+ * Supported user roles.
+ * @readonly
  */
-const UserRole = {
+export const UserRole = Object.freeze({
   CUSTOMER: "customer",
   RESTAURANT: "restaurant",
   RIDER: "rider",
   ADMIN: "admin",
-};
+});
 
 /**
- * Mongoose schema for User
- * @type {Schema}
+ * Array of allowed role values for schema and runtime checks.
  */
-const UserSchema = new Schema(
+export const USER_ROLES = Object.freeze(Object.values(UserRole));
+
+/**
+ * Removes sensitive and internal fields when serializing a User document.
+ * @param {object} _doc - Original Mongoose document
+ * @param {object} ret - Plain serialized object
+ * @returns {object} Safe serialized user object
+ */
+function sanitizeUserTransform(_doc, ret) {
+  delete ret.password;
+  delete ret.__v;
+  return ret;
+}
+
+const userSchema = new Schema(
   {
-    name: { type: String, required: true },
-    email: { type: String, required: true, unique: true },
-    password: { type: String, required: true },
+    name: {
+      type: String,
+      required: [true, "Name is required"],
+      trim: true,
+      minlength: [2, "Name must be at least 2 characters long"],
+      maxlength: [100, "Name must be at most 100 characters long"],
+    },
+    email: {
+      type: String,
+      required: [true, "Email is required"],
+      unique: true,
+      trim: true,
+      lowercase: true,
+    },
+    password: {
+      type: String,
+      required: [true, "Password is required"],
+      select: false,
+    },
     role: {
       type: String,
-      enum: [UserRole.CUSTOMER, UserRole.RESTAURANT, UserRole.RIDER, UserRole.ADMIN],
-      required: true,
+      enum: {
+        values: USER_ROLES,
+        message: "Role must be one of: customer, restaurant, rider, admin",
+      },
+      required: [true, "Role is required"],
+      default: UserRole.CUSTOMER,
     },
-    phone: { type: String },
-    isActive: { type: Boolean, default: true },
+    phone: {
+      type: String,
+      trim: true,
+    },
+    isActive: {
+      type: Boolean,
+      default: true,
+    },
   },
-  { timestamps: true }
+  {
+    timestamps: true,
+    toJSON: { transform: sanitizeUserTransform },
+    toObject: { transform: sanitizeUserTransform },
+  }
 );
 
-// Indexes for common queries
-UserSchema.index({ email: 1 }, { unique: true });
-UserSchema.index({ role: 1, isActive: 1 });
+// Compound index for querying active users by role.
+// Email uniqueness index is already created by `unique: true` on the email field.
+userSchema.index({ role: 1, isActive: 1 });
 
-/**
- * User class for Mongoose model
- * @typedef {import("mongoose").Document<IUser>} IUser
- * @property {string} name
- * @property {string} email
- * @property {string} password
- * @property {string} role
- * @property {string} [phone]
- * @property {boolean} isActive
- * @property {Date} createdAt
- * @property {Date} updatedAt
- */
+export const User = mongoose.models.User || model("User", userSchema);
 
-/**
- * Mongoose model for User
- * @type {import("mongoose").model<IUser, import("mongoose").Document>}
- */
-const User = model("User", UserSchema);
-
-module.exports = User;
-module.exports.UserRole = UserRole;
+export default User;
