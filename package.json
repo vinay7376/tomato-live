@@ -13,13 +13,14 @@
   "dependencies": {
     "bcryptjs": "^3.0.3",
     "bullmq": "^6.9.0",
+    "cors": "^2.8.5",
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
+    "jsonwebtoken": "^9.0.3",
     "mongoose": "^9.13.6",
     "redis": "^6.4.0",
     "socket.io": "^4.8.4",
-    "zod": "^4.6.7",
-    "cors": "^2.8.5"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "supertest": "^7.3.2",
