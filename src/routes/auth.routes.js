@@ -9,6 +9,7 @@ import bcrypt from "bcryptjs";
 import { User } from "../models/User.model.js";
 import { formatZodErrors, loginSchema, registerSchema } from "../utils/auth.validation.js";
 import { generateToken } from "../utils/jwt.js";
+import { authenticateJWT } from "../middleware/auth.middleware.js";
 
 const router = Router();
 const BCRYPT_SALT_ROUNDS = 10;
@@ -130,6 +131,16 @@ router.post("/login", async (req, res, next) => {
   } catch (error) {
     return next(error);
   }
+});
+
+/**
+ * GET /api/auth/me
+ * Returns the currently authenticated user's safe profile.
+ */
+router.get("/me", authenticateJWT, (req, res) => {
+  return res.status(200).json({
+    user: req.user,
+  });
 });
 
 export default router;
