@@ -1,10 +1,10 @@
 /**
- * Authentication Middleware.
+ * Authentication and Role-Based Authorization Middleware.
  * @module middleware/auth.middleware
  */
 
 import mongoose from "mongoose";
-import { User } from "../models/User.model.js";
+import { User, USER_ROLES, UserRole } from "../models/User.model.js";
 import { verifyToken } from "../utils/jwt.js";
 
 /**
@@ -109,3 +109,35 @@ export async function authenticateJWT(req, res, next) {
     return next(error);
   }
 }
+
+/**
+ * Authorization middleware factory enforcing role-based access control.
+ * Always relies on req.user.role populated by authenticateJWT — never req.body or req.query.
+ * @param  {...string} allowedRoles
+ * @returns {import("express").RequestHandler}
+ */
+export function authorize(...allowedRoles) {
+  return (req, res, next) => {
+    if (!req.user) {
+      return res.status(401).json({
+        message: "Authentication is required",
+        code: "AUTHENTICATION_REQUIRED",
+      });
+    }
+
+    if (!allowedRoles.includes(req.user.role)) {
+      return res.status(403).json({
+        message: `Access denied. Required roles: ${allowedRoles.join(", ")}`,
+        code: "FORBIDDEN",
+      });
+    }
+
+    return next();
+  };
+}
+
+export const isCustomer = authorize(UserRole.CUSTOMER);
+export const isRestaurant = authorize(UserRole.RESTAURANT);
+export const isRider = authorize(UserRole.RIDER);
+export const isAdmin = authorize(UserRole.ADMIN);
+export const isAuthenticated = authorize(...USER_ROLES);
