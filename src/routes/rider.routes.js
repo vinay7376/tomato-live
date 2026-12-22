@@ -4,9 +4,12 @@
  * @module routes/rider.routes
  */
 
-const router = require("express").Router();
-const { Rider, Order } = require("../models");
-const { authenticateJWT } = require("../middleware/auth.middleware");
+import { Router } from "express";
+import { Rider } from "../models/Rider.model.js";
+import { Order } from "../models/Order.model.js";
+import { authenticateJWT } from "../middleware/auth.middleware.js";
+
+const router = Router();
 
 /**
  * Validation schemas using Zod for runtime validation
@@ -132,4 +135,4 @@ router.get("/:id/offers", authenticateJWT, async (req, res) => {
   }
 });
 
-module.exports = router;
+export default router;

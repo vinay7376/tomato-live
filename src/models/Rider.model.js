@@ -5,14 +5,14 @@
  * @module models/Rider.model
  */
 
-const mongoose = require("mongoose");
-const { Schema } = mongoose;
+import mongoose from "mongoose";
+const { Schema, model } = mongoose;
 
 /**
  * Rider status enum
  * @enum {string}
  */
-const RiderStatus = {
+export const RiderStatus = {
   AVAILABLE: "available",
   BUSY: "busy",
   OFFLINE: "offline",
@@ -69,7 +69,6 @@ RiderSchema.index({ status: 1, currentLocation: "2dsphere" });
  * Mongoose model for Rider
  * @type {import("mongoose").model<IRider, import("mongoose").Document>}
  */
-const Rider = model("Rider", RiderSchema);
+export const Rider = mongoose.models.Rider || model("Rider", RiderSchema);
 
-module.exports = Rider;
-module.exports.RiderStatus = RiderStatus;
+export default Rider;

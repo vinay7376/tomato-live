@@ -5,9 +5,11 @@
  * @module routes/payment.routes
  */
 
-const router = require("express").Router();
-const crypto = require("crypto");
-const { Order } = require("../models");
+import { Router } from "express";
+import crypto from "crypto";
+import { Order } from "../models/Order.model.js";
+
+const router = Router();
 
 /**
  * Webhook secret configurable via environment variable.
@@ -155,4 +157,4 @@ router.get("/health", (req, res) => {
   res.json({ status: "ok", webhookSecretConfigured: !!WEBHOOK_SECRET });
 });
 
-module.exports = router;
+export default router;

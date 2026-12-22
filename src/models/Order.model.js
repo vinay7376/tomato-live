@@ -5,14 +5,14 @@
  * @module models/Order.model
  */
 
-const mongoose = require("mongoose");
-const { Schema } = mongoose;
+import mongoose from "mongoose";
+const { Schema, model } = mongoose;
 
 /**
  * Order status enum
  * @enum {string}
  */
-const OrderStatus = {
+export const OrderStatus = {
   PLACED: "PLACED",
   ACCEPTED: "ACCEPTED",
   READY: "READY",
@@ -131,7 +131,6 @@ OrderSchema.methods.cancel = function (reason) {
  * Mongoose model for Order
  * @type {import("mongoose").model}
  */
-const Order = model("Order", OrderSchema);
+export const Order = mongoose.models.Order || model("Order", OrderSchema);
 
-module.exports = Order;
-module.exports.OrderStatus = OrderStatus;
+export default Order;

@@ -4,9 +4,11 @@
  * @module routes/evaluation.routes
  */
 
-const router = require("express").Router();
-const { Order } = require("../models");
-const { authenticateJWT } = require("../middleware/auth.middleware");
+import { Router } from "express";
+import { Order } from "../models/Order.model.js";
+import { authenticateJWT } from "../middleware/auth.middleware.js";
+
+const router = Router();
 
 // Check evaluation endpoint flag
 const ENABLE_EVAL_ENDPOINT = process.env.ENABLE_EVAL_ENDPOINT === "true";
@@ -70,4 +72,4 @@ router.get("/status", async (req, res) => {
   });
 });
 
-module.exports = router;
+export default router;
