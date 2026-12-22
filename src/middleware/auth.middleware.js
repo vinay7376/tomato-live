@@ -1,99 +1,111 @@
 /**
- * Authentication Middleware for Tomato Live Backend
- * JWT verification and role-based authorization.
+ * Authentication Middleware.
  * @module middleware/auth.middleware
  */
 
-const jwt = require("jsonwebtoken");
-const { User } = require("../models/User.model");
+import mongoose from "mongoose";
+import { User } from "../models/User.model.js";
+import { verifyToken } from "../utils/jwt.js";
 
 /**
- * Extended Request object with user property
- * @typedef {Object} AuthRequest
- * @property {Object} [user]
- * @property {string} [user.id]
- * @property {string} [user.role]
- * @property {string} [user.email]
+ * Extracts a Bearer token from the Authorization header.
+ * Returns null if the header is missing or malformed.
+ * @param {string | undefined} authHeader
+ * @returns {string | null}
  */
+function extractBearerToken(authHeader) {
+  if (typeof authHeader !== "string") {
+    return null;
+  }
+
+  const parts = authHeader.trim().split(/\s+/);
+  if (parts.length !== 2 || parts[0] !== "Bearer" || !parts[1]) {
+    return null;
+  }
+
+  return parts[1];
+}
 
 /**
- * JWT Authentication middleware
- * Verifies the Bearer token and attaches user to request.
- * @param {Object} req - Express request object
- * @param {Object} res - Express response object
- * @param {Function} next - Express next middleware function
- * @returns {void}
+ * Verifies the JWT Bearer token and attaches the authenticated user's safe profile to req.user.
+ * @param {import("express").Request} req
+ * @param {import("express").Response} res
+ * @param {import("express").NextFunction} next
  */
-const authenticateJWT = async (req, res, next) => {
+export async function authenticateJWT(req, res, next) {
   try {
     const authHeader = req.headers.authorization;
-
-    if (!authHeader || !authHeader.startsWith("Bearer ")) {
-      return res.status(401).json({ message: "Authorization header missing or invalid" });
+    if (!authHeader) {
+      return res.status(401).json({
+        message: "Authorization token is required",
+        code: "TOKEN_MISSING",
+      });
     }
 
-    const token = authHeader.split(" ")[1];
-
+    const token = extractBearerToken(authHeader);
     if (!token) {
-      return res.status(401).json({ message: "Token missing" });
+      return res.status(401).json({
+        message: "Authorization header must follow the format: Bearer <token>",
+        code: "TOKEN_MALFORMED",
+      });
     }
 
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-
-    // Check for decoded with id or _id property
-    const userId = decoded.id || decoded._id;
-
-    if (!userId) {
-      return res.status(401).json({ message: "Invalid token payload" });
+    let decoded;
+    try {
+      decoded = verifyToken(token);
+    } catch (err) {
+      if (err?.code === "JWT_SECRET_MISSING") {
+        return next(err);
+      }
+      if (err?.name === "TokenExpiredError") {
+        return res.status(401).json({
+          message: "Token has expired",
+          code: "TOKEN_EXPIRED",
+        });
+      }
+      return res.status(401).json({
+        message: "Invalid authentication token",
+        code: "TOKEN_INVALID",
+      });
     }
 
-    const user = await User.findById(userId).select("-password");
-
-    if (!user || !user.isActive) {
-      return res.status(401).json({ message: "User not found or inactive" });
+    const userId = decoded?.id || decoded?.sub || decoded?._id;
+    if (!userId || !mongoose.isValidObjectId(userId)) {
+      return res.status(401).json({
+        message: "Invalid token payload",
+        code: "TOKEN_INVALID",
+      });
     }
 
+    const user = await User.findById(userId);
+    if (!user) {
+      return res.status(401).json({
+        message: "Authenticated user no longer exists",
+        code: "USER_NOT_FOUND",
+      });
+    }
+
+    if (!user.isActive) {
+      return res.status(401).json({
+        message: "User account is inactive",
+        code: "USER_INACTIVE",
+      });
+    }
+
+    // Attach only safe, verified database fields — never password hashes or untrusted client data.
     req.user = {
       id: user._id.toString(),
-      role: user.role,
+      name: user.name,
       email: user.email,
+      role: user.role,
+      ...(user.phone ? { phone: user.phone } : {}),
+      isActive: user.isActive,
+      createdAt: user.createdAt,
+      updatedAt: user.updatedAt,
     };
 
-    next();
+    return next();
   } catch (error) {
-    if (error.name === "JsonWebTokenError") {
-      return res.status(401).json({ message: "Invalid token" });
-    }
-    if (error.name === "TokenExpiredError") {
-      return res.status(401).json({ message: "Token expired" });
-    }
-    return res.status(500).json({ message: "Internal server error" });
+    return next(error);
   }
-};
-
-/**
- * Role-based authorization middleware
- * @param  {...string} roles - Required roles to access the route
- * @returns {Function} Express middleware function
- */
-const authorize = (...roles) => {
-  return async (req, res, next) => {
-    if (!req.user) {
-      return res.status(401).json({ message: "Unauthorized - no user in request" });
-    }
-
-    if (!roles.includes(req.user.role)) {
-      return res.status(403).json({ message: `Access denied. Required roles: ${roles.join(", ")}` });
-    }
-
-    next();
-  };
-};
-
-// Convenience middleware for each role
-module.exports.isCustomer = authorize("customer");
-module.exports.isRestaurant = authorize("restaurant");
-module.exports.isRider = authorize("rider");
-module.exports.isAdmin = authorize("admin");
-module.exports.isAuthenticated = authorize("customer", "restaurant", "rider", "admin");
-module.exports.authenticateJWT = authenticateJWT;
+}
