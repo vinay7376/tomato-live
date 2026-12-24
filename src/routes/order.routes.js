@@ -1,175 +1,396 @@
 /**
  * Order Routes for Tomato Live Backend
- * Handles order creation, status updates, and tracking.
+ * Handles order creation (with idempotency), state machine status transitions,
+ * cancellation rules, and ownership-checked order retrieval.
  * @module routes/order.routes
  */
 
+import crypto from "crypto";
+import mongoose from "mongoose";
 import { Router } from "express";
-import { Order } from "../models/Order.model.js";
-import { authenticateJWT } from "../middleware/auth.middleware.js";
+import { Order, OrderStatus, PaymentStatus } from "../models/Order.model.js";
+import { Rider } from "../models/Rider.model.js";
+import { User, UserRole } from "../models/User.model.js";
+import { authenticateJWT, isCustomer } from "../middleware/auth.middleware.js";
+import {
+  calculateOrderTotal,
+  createOrderSchema,
+  formatZodErrors,
+  idempotencyKeySchema,
+  updateOrderStatusSchema,
+} from "../utils/order.validation.js";
 
 const router = Router();
 
 /**
- * Validation schemas using Zod for runtime validation
+ * Generates a collision-resistant human-readable order number.
+ * @returns {string}
  */
-const createOrderSchema = {
-  customer: null,
-  restaurant: null,
-  items: [],
-  totalAmount: 0,
-};
+function generateOrderNumber() {
+  return `TOMO-${crypto.randomBytes(6).toString("hex").toUpperCase()}`;
+}
+
+/**
+ * Returns a consistent safe JSON representation of an Order document.
+ * @param {object} order
+ * @returns {object}
+ */
+function serializeOrder(order) {
+  const data = typeof order.toJSON === "function" ? order.toJSON() : order;
+  const serialized = {
+    id: (data._id || data.id).toString(),
+    orderNumber: data.orderNumber,
+    status: data.status,
+    paymentStatus: data.paymentStatus,
+    customer: data.customer,
+    restaurant: data.restaurant,
+    rider: data.rider ?? null,
+    items: data.items,
+    totalAmount: data.totalAmount,
+    createdAt: data.createdAt,
+    updatedAt: data.updatedAt,
+  };
+
+  if (data.cancellationReason) serialized.cancellationReason = data.cancellationReason;
+  if (data.cancelledBy) serialized.cancelledBy = data.cancelledBy;
+  if (data.cancelledAt) serialized.cancelledAt = data.cancelledAt;
+  if (data.rating !== undefined) serialized.rating = data.rating;
+  if (data.review !== undefined) serialized.review = data.review;
+
+  return serialized;
+}
+
+/**
+ * Extracts a string ID from either a raw ObjectId/string or a populated document.
+ * @param {any} ref
+ * @returns {string | null}
+ */
+function extractRefId(ref) {
+  if (!ref) return null;
+  if (typeof ref === "string") return ref;
+  if (ref._id) return ref._id.toString();
+  if (typeof ref.toString === "function") return ref.toString();
+  return null;
+}
+
+/**
+ * Resolves the User ID linked to the order's assigned Rider document, if any.
+ * @param {any} riderRef
+ * @returns {Promise<string | null>}
+ */
+async function getAssignedRiderUserId(riderRef) {
+  if (!riderRef) return null;
+  if (typeof riderRef === "object" && riderRef.user) {
+    return extractRefId(riderRef.user);
+  }
+  const riderId = extractRefId(riderRef);
+  if (!riderId || !mongoose.isValidObjectId(riderId)) return null;
+  const rider = await Rider.findById(riderId).select("user");
+  return rider ? extractRefId(rider.user) : null;
+}
+
+/**
+ * Checks whether `user` is permitted to perform `nextStatus` on `order`.
+ * @param {object} order
+ * @param {string} nextStatus
+ * @param {object} user
+ * @param {string | null} assignedRiderUserId
+ * @returns {boolean}
+ */
+function canPerformTransition(order, nextStatus, user, assignedRiderUserId) {
+  const isOwnerCustomer = extractRefId(order.customer) === user.id;
+  const isOwnerRestaurant = extractRefId(order.restaurant) === user.id;
+  const isAssignedRider = assignedRiderUserId !== null && assignedRiderUserId === user.id;
+
+  if (nextStatus === OrderStatus.CANCELLED) {
+    return (
+      user.role === UserRole.ADMIN ||
+      (user.role === UserRole.CUSTOMER && isOwnerCustomer) ||
+      (user.role === UserRole.RESTAURANT && isOwnerRestaurant)
+    );
+  }
+
+  if (nextStatus === OrderStatus.ACCEPTED || nextStatus === OrderStatus.READY) {
+    return user.role === UserRole.RESTAURANT && isOwnerRestaurant;
+  }
+
+  if (nextStatus === OrderStatus.PICKED_UP || nextStatus === OrderStatus.DELIVERED) {
+    return user.role === UserRole.RIDER && isAssignedRider;
+  }
+
+  return false;
+}
+
+/**
+ * Checks whether `user` is permitted to view `order` (prevents IDOR).
+ * @param {object} order
+ * @param {object} user
+ * @param {string | null} assignedRiderUserId
+ * @returns {boolean}
+ */
+function canViewOrder(order, user, assignedRiderUserId) {
+  if (user.role === UserRole.ADMIN) return true;
+  if (user.role === UserRole.CUSTOMER) return extractRefId(order.customer) === user.id;
+  if (user.role === UserRole.RESTAURANT) return extractRefId(order.restaurant) === user.id;
+  if (user.role === UserRole.RIDER) {
+    return assignedRiderUserId !== null && assignedRiderUserId === user.id;
+  }
+  return false;
+}
 
 /**
  * POST /api/orders
- * Create a new order
- * Auth: customer
+ * Creates a new order for the authenticated customer.
+ * Supports atomic idempotency via the optional `Idempotency-Key` header.
+ * Totals are always computed server-side from line items.
  */
-router.post("/", authenticateJWT, async (req, res) => {
+router.post("/", authenticateJWT, isCustomer, async (req, res, next) => {
   try {
-    // In a full implementation, we'd validate customer from req.user
-    // For now, create a basic order
-    const { customer, restaurant, items, totalAmount } = req.body;
-
-    if (!customer || !restaurant) {
-      return res.status(400).json({ message: "Customer and restaurant are required" });
+    const parsed = createOrderSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        message: "Validation failed",
+        code: "VALIDATION_ERROR",
+        errors: formatZodErrors(parsed.error),
+      });
     }
 
-    // Generate order number
-    const orderNumber = `TOMO-${Date.now()}`;
+    const rawIdempotencyKey = req.get("Idempotency-Key");
+    let idempotencyKey;
+    if (rawIdempotencyKey !== undefined) {
+      const keyResult = idempotencyKeySchema.safeParse(rawIdempotencyKey);
+      if (!keyResult.success) {
+        return res.status(400).json({
+          message: "Invalid Idempotency-Key header",
+          code: "INVALID_IDEMPOTENCY_KEY",
+          errors: formatZodErrors(keyResult.error),
+        });
+      }
+      idempotencyKey = keyResult.data;
 
-    const order = new Order({
-      orderNumber,
-      customer,
-      restaurant,
-      items: items || [],
-      totalAmount: totalAmount || 0,
-      status: "PLACED",
+      const existing = await Order.findOne({ customer: req.user.id, idempotencyKey });
+      if (existing) {
+        return res.status(200).json({
+          message: "Order already created (idempotent replay)",
+          idempotentReplay: true,
+          order: serializeOrder(existing),
+        });
+      }
+    }
+
+    const { restaurantId, items } = parsed.data;
+
+    const restaurant = await User.findOne({
+      _id: restaurantId,
+      role: UserRole.RESTAURANT,
+      isActive: true,
+    });
+    if (!restaurant) {
+      return res.status(404).json({
+        message: "Restaurant not found or inactive",
+        code: "RESTAURANT_NOT_FOUND",
+      });
+    }
+
+    // Server-side calculation guarantees client-supplied totals are never trusted.
+    const totalAmount = calculateOrderTotal(items);
+
+    const order = await Order.create({
+      orderNumber: generateOrderNumber(),
+      customer: req.user.id,
+      restaurant: restaurant._id,
+      items,
+      totalAmount,
+      status: OrderStatus.PLACED,
+      paymentStatus: PaymentStatus.PENDING,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
     });
 
-    await order.save();
-
-    res.status(201).json({
+    return res.status(201).json({
       message: "Order created successfully",
-      order: {
-        id: order._id,
-        orderNumber: order.orderNumber,
-        status: order.status,
-        customer: order.customer,
-        restaurant: order.restaurant,
-        totalAmount: order.totalAmount,
-        createdAt: order.createdAt,
-      },
+      order: serializeOrder(order),
     });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    // Handle concurrent duplicate requests carrying the same (customer, Idempotency-Key).
+    if (error?.code === 11000 && req.get("Idempotency-Key")) {
+      const key = req.get("Idempotency-Key").trim();
+      const existing = await Order.findOne({ customer: req.user.id, idempotencyKey: key });
+      if (existing) {
+        return res.status(200).json({
+          message: "Order already created (idempotent replay)",
+          idempotentReplay: true,
+          order: serializeOrder(existing),
+        });
+      }
+    }
+    return next(error);
   }
 });
 
 /**
  * POST /api/orders/:id/status
- * Update order status
- * Auth: restaurant or admin (or rider in some cases)
+ * Transitions an order along the legal state machine with role, ownership,
+ * payment, and atomic concurrency checks.
  */
-router.post("/:id/status", authenticateJWT, async (req, res) => {
+router.post("/:id/status", authenticateJWT, async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { status } = req.body;
-
-    if (!status) {
-      return res.status(400).json({ message: "Status is required" });
-    }
-
-    const order = await Order.findById(id);
-
-    if (!order) {
-      return res.status(404).json({ message: "Order not found" });
-    }
-
-    // Check if transition is valid
-    if (!order.canTransitionTo(status)) {
+    if (!mongoose.isValidObjectId(id)) {
       return res.status(400).json({
-        message: `Invalid status transition from ${order.status} to ${status}`,
+        message: "Invalid order ID format",
+        code: "INVALID_ID",
       });
     }
 
-    // Business rule: order cannot be accepted before successful payment
-    // (This would be checked in the payment webhook)
+    const parsed = updateOrderStatusSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        message: "Validation failed",
+        code: "VALIDATION_ERROR",
+        errors: formatZodErrors(parsed.error),
+      });
+    }
 
-    await order.accept(order.rider);
+    const { status: nextStatus, reason } = parsed.data;
 
-    res.json({
+    const order = await Order.findById(id);
+    if (!order) {
+      return res.status(404).json({
+        message: "Order not found",
+        code: "ORDER_NOT_FOUND",
+      });
+    }
+
+    const assignedRiderUserId =
+      nextStatus === OrderStatus.PICKED_UP || nextStatus === OrderStatus.DELIVERED
+        ? await getAssignedRiderUserId(order.rider)
+        : null;
+
+    if (!canPerformTransition(order, nextStatus, req.user, assignedRiderUserId)) {
+      return res.status(403).json({
+        message: `You are not authorized to transition this order to ${nextStatus}`,
+        code: "FORBIDDEN",
+      });
+    }
+
+    if (!order.canTransitionTo(nextStatus)) {
+      const code =
+        nextStatus === OrderStatus.CANCELLED
+          ? "CANCELLATION_NOT_ALLOWED"
+          : "INVALID_STATUS_TRANSITION";
+      return res.status(409).json({
+        message: `Invalid status transition from ${order.status} to ${nextStatus}`,
+        code,
+      });
+    }
+
+    if (nextStatus === OrderStatus.ACCEPTED && order.paymentStatus !== PaymentStatus.PAID) {
+      return res.status(409).json({
+        message: "Order cannot be accepted before successful payment",
+        code: "PAYMENT_REQUIRED",
+      });
+    }
+
+    const updateFields = { status: nextStatus };
+    if (nextStatus === OrderStatus.CANCELLED) {
+      updateFields.cancelledAt = new Date();
+      updateFields.cancelledBy = req.user.id;
+      if (reason) updateFields.cancellationReason = reason;
+    }
+
+    // Atomic conditional update prevents two concurrent transitions from both succeeding.
+    const updatedOrder = await Order.findOneAndUpdate(
+      { _id: order._id, status: order.status },
+      { $set: updateFields },
+      { returnDocument: "after" }
+    );
+
+    if (!updatedOrder) {
+      return res.status(409).json({
+        message: "Order status was modified concurrently. Please retry.",
+        code: "ORDER_STATE_CONFLICT",
+      });
+    }
+
+    return res.status(200).json({
       message: "Order status updated successfully",
-      order: {
-        id: order._id,
-        orderNumber: order.orderNumber,
-        status: order.status,
-        rider: order.rider,
-      },
+      order: serializeOrder(updatedOrder),
     });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return next(error);
   }
 });
 
 /**
  * GET /api/orders/:id
- * Get order details
- * Auth: customer, restaurant, admin
+ * Retrieves a single order for authorized parties only (customer, restaurant,
+ * assigned rider, or admin). Prevents IDOR access.
  */
-router.get("/:id", authenticateJWT, async (req, res) => {
+router.get("/:id", authenticateJWT, async (req, res, next) => {
   try {
     const { id } = req.params;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({
+        message: "Invalid order ID format",
+        code: "INVALID_ID",
+      });
+    }
 
     const order = await Order.findById(id)
       .populate("customer", "name email")
       .populate("restaurant", "name")
-      .populate("rider", "user status currentLocation");
+      .populate("rider", "user status");
 
     if (!order) {
-      return res.status(404).json({ message: "Order not found" });
+      return res.status(404).json({
+        message: "Order not found",
+        code: "ORDER_NOT_FOUND",
+      });
     }
 
-    res.json({
-      order: {
-        id: order._id,
-        orderNumber: order.orderNumber,
-        status: order.status,
-        customer: order.customer,
-        restaurant: order.restaurant,
-        items: order.items,
-        totalAmount: order.totalAmount,
-        rider: order.rider,
-        rating: order.rating,
-        createdAt: order.createdAt,
-        updatedAt: order.updatedAt,
-      },
+    const assignedRiderUserId = await getAssignedRiderUserId(order.rider);
+    if (!canViewOrder(order, req.user, assignedRiderUserId)) {
+      return res.status(403).json({
+        message: "You are not authorized to view this order",
+        code: "FORBIDDEN",
+      });
+    }
+
+    return res.status(200).json({
+      order: serializeOrder(order),
     });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return next(error);
   }
 });
 
 /**
  * GET /api/orders/:id/track
- * Track order real-time
- * Auth: customer
+ * Scaffold endpoint preserved from Phase 1 (real-time tracking belongs to Phase 6).
  */
-router.get("/:id/track", authenticateJWT, async (req, res) => {
+router.get("/:id/track", authenticateJWT, async (req, res, next) => {
   try {
     const { id } = req.params;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({
+        message: "Invalid order ID format",
+        code: "INVALID_ID",
+      });
+    }
 
     const order = await Order.findById(id);
 
     if (!order) {
-      return res.status(404).json({ message: "Order not found" });
+      return res.status(404).json({
+        message: "Order not found",
+        code: "ORDER_NOT_FOUND",
+      });
     }
 
-    res.json({
+    return res.json({
       orderId: order._id,
       orderNumber: order.orderNumber,
       status: order.status,
-      // ETA calculation based on status
       eta: order.status
         ? {
             PLACED: "Pending restaurant acceptance",
@@ -177,11 +398,12 @@ router.get("/:id/track", authenticateJWT, async (req, res) => {
             READY: "Order ready for pickup",
             PICKED_UP: "Rider en route",
             DELIVERED: "Order delivered",
+            CANCELLED: "Order cancelled",
           }[order.status]
         : null,
     });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return next(error);
   }
 });
 
