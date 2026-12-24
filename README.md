@@ -119,5 +119,24 @@ Response (`200 OK`):
 - `discoverNearbyEligibleRiders()` queries Redis GEO within `RIDER_SEARCH_RADIUS_KM` (default `5` km), filters out stale entries, and verifies remaining riders in MongoDB (excluding deleted or `offline` riders).
 - Redis is used strictly for candidate discovery; MongoDB remains the authoritative source of truth.
 
+## Asynchronous Smart Dispatch (Phase 5 — BullMQ)
+
+### Running Separate Processes
+- **API server:** `npm run dev` (or `npm start`)
+- **Dispatch worker:** `npm run worker`
+
+### Architecture & Reliability
+- **Trigger:** When a restaurant transitions an order to `READY`, the order's `dispatchStatus` is set to `PENDING` and a `DispatchOutbox` record is upserted in MongoDB before enqueuing an idempotent BullMQ job (`jobId: dispatch-<orderId>`).
+- **At-least-once recovery:** Because local MongoDB may run standalone without multi-document transactions, if Redis/BullMQ is down during `READY`, the outbox record remains `PENDING` and the worker's periodic publisher retries `publishPendingDispatchEvents()`.
+- **Worker & expiry:** BullMQ (`ioredis` connection with `maxRetriesPerRequest: null`) discovers fresh eligible riders via Phase 4's Redis GEO service, verifies capacity and status in MongoDB, creates a single `PENDING` `RiderOffer` (enforced by a partial unique index on `{ order: 1 }`), and schedules a delayed expiry job (`RIDER_OFFER_TIMEOUT_SECONDS=30`). If unanswered, the offer expires and the next eligible rider is offered automatically.
+- **Atomic acceptance & capacity:** `POST /api/riders/:id/offers/:offerId/accept` uses ordered single-document conditional `findOneAndUpdate` calls with explicit compensation/rollback to guarantee:
+  - An order is never assigned to two riders.
+  - A rider never exceeds `min(rider.capacity, RIDER_MAX_ACTIVE_ORDERS)`.
+  - Duplicate accepts by the winning rider are idempotent.
+
+### Rider Offer Endpoints
+- `GET /api/riders/:id/offers` — Paginated offers for the authenticated rider (`?status=PENDING&page=1&limit=20`).
+- `POST /api/riders/:id/offers/:offerId/accept` — Atomically accepts a `PENDING`, unexpired offer.
+
 ## License
 MIT
