@@ -13,6 +13,7 @@ import { Rider } from "../models/Rider.model.js";
 import { User, UserRole } from "../models/User.model.js";
 import { authenticateJWT, isCustomer } from "../middleware/auth.middleware.js";
 import { triggerOrderDispatch } from "../services/dispatch.service.js";
+import { buildTrackingSnapshot, emitOrderStatusUpdate } from "../sockets/tracking.socket.js";
 import {
   calculateOrderTotal,
   createOrderSchema,
@@ -334,6 +335,12 @@ router.post("/:id/status", authenticateJWT, async (req, res, next) => {
       await triggerOrderDispatch(updatedOrder._id);
     }
 
+    // Broadcast status update strictly after successful database persistence.
+    emitOrderStatusUpdate(updatedOrder, {
+      previousStatus: order.status,
+      timestamp: new Date(),
+    });
+
     return res.status(200).json({
       message: "Order status updated successfully",
       order: serializeOrder(updatedOrder),
@@ -388,7 +395,8 @@ router.get("/:id", authenticateJWT, async (req, res, next) => {
 
 /**
  * GET /api/orders/:id/track
- * Scaffold endpoint preserved from Phase 1 (real-time tracking belongs to Phase 6).
+ * Returns the current persisted tracking snapshot (status, payment status,
+ * latest rider location, and approximate ETA) with strict ownership/IDOR checks.
  */
 router.get("/:id/track", authenticateJWT, async (req, res, next) => {
   try {
@@ -400,30 +408,22 @@ router.get("/:id/track", authenticateJWT, async (req, res, next) => {
       });
     }
 
-    const order = await Order.findById(id);
-
-    if (!order) {
+    const loaded = await buildTrackingSnapshot(id);
+    if (!loaded) {
       return res.status(404).json({
         message: "Order not found",
         code: "ORDER_NOT_FOUND",
       });
     }
 
-    return res.json({
-      orderId: order._id,
-      orderNumber: order.orderNumber,
-      status: order.status,
-      eta: order.status
-        ? {
-            PLACED: "Pending restaurant acceptance",
-            ACCEPTED: "Preparing order",
-            READY: "Order ready for pickup",
-            PICKED_UP: "Rider en route",
-            DELIVERED: "Order delivered",
-            CANCELLED: "Order cancelled",
-          }[order.status]
-        : null,
-    });
+    if (!canViewOrder(loaded.order, req.user, loaded.assignedRiderUserId)) {
+      return res.status(403).json({
+        message: "You are not authorized to track this order",
+        code: "FORBIDDEN",
+      });
+    }
+
+    return res.status(200).json(loaded.snapshot);
   } catch (error) {
     return next(error);
   }

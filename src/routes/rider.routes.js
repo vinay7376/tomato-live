@@ -7,14 +7,16 @@
 
 import mongoose from "mongoose";
 import { Router } from "express";
+import { Order } from "../models/Order.model.js";
 import { Rider, RiderStatus } from "../models/Rider.model.js";
 import { RiderOffer, OFFER_STATUSES } from "../models/RiderOffer.model.js";
 import { authenticateJWT, isRider } from "../middleware/auth.middleware.js";
-import { acceptRiderOffer } from "../services/dispatch.service.js";
+import { ACTIVE_ASSIGNED_ORDER_STATUSES, acceptRiderOffer } from "../services/dispatch.service.js";
 import {
   removeRiderLocationGeo,
   updateRiderLocationGeo,
 } from "../services/riderLocation.service.js";
+import { emitRiderLocationUpdate } from "../sockets/tracking.socket.js";
 import { formatZodErrors, locationUpdateSchema } from "../utils/rider.validation.js";
 
 const router = Router();
@@ -96,6 +98,18 @@ router.post("/:id/location", authenticateJWT, isRider, async (req, res, next) =>
       }
       return next(mongoError);
     }
+
+    // Broadcast location only to this rider's currently assigned active order rooms.
+    const activeOrders = await Order.find({
+      rider: rider._id,
+      status: { $in: ACTIVE_ASSIGNED_ORDER_STATUSES },
+    }).select("_id pickupLocation");
+    emitRiderLocationUpdate(activeOrders, {
+      riderId,
+      latitude,
+      longitude,
+      timestamp: updatedAt,
+    });
 
     return res.status(200).json({
       message: "Rider location updated successfully",

@@ -7,7 +7,7 @@
 
 import "dotenv/config";
 import mongoose from "mongoose";
-import { server } from "./app.js";
+import { io, server } from "./app.js";
 import { connectRedis, disconnectRedis } from "./config/redis.js";
 
 const PORT = process.env.PORT || 3000;
@@ -20,6 +20,7 @@ async function shutdown(signal) {
   shuttingDown = true;
   console.log(`Received ${signal}. Shutting down gracefully...`);
 
+  await new Promise((resolve) => io.close(resolve));
   await new Promise((resolve) => server.close(resolve));
   await disconnectRedis().catch((err) => console.error("Redis disconnect error:", err.message));
   await mongoose.disconnect().catch((err) => console.error("MongoDB disconnect error:", err.message));

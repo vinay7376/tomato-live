@@ -1,6 +1,6 @@
 /**
  * Main Application Entry Point for Tomato Live Backend
- * Sets up Express app, CORS, raw-body capture, routes, Socket.IO, and error handlers.
+ * Sets up Express app, CORS, raw-body capture, routes, Socket.IO tracking, and error handlers.
  * Connection startup and server.listen() live in src/server.js so this app can be
  * imported cleanly by tests without side effects.
  * @module app
@@ -19,14 +19,15 @@ import paymentRoutes from "./routes/payment.routes.js";
 import evaluationRoutes from "./routes/evaluation.routes.js";
 import { errorHandler, notFoundHandler } from "./middleware/error.middleware.js";
 import { authenticateJWT } from "./middleware/auth.middleware.js";
+import { initTrackingSocket } from "./sockets/tracking.socket.js";
 
 const app = express();
 
-// Parse JSON bodies and capture exact raw body for future webhook HMAC verification.
+// Parse JSON bodies while preserving the exact raw bytes for HMAC webhook verification.
 app.use(
   express.json({
     verify: (req, _res, buf) => {
-      req.rawBody = buf.toString("utf8");
+      req.rawBody = Buffer.from(buf);
     },
   })
 );
@@ -35,7 +36,7 @@ app.use(
 const corsOptions = {
   origin: process.env.CORS_ORIGIN || "http://localhost:5173",
   methods: ["GET", "POST", "PUT", "DELETE"],
-  allowedHeaders: ["Content-Type", "Authorization"],
+  allowedHeaders: ["Content-Type", "Authorization", "Idempotency-Key", "X-Signature"],
   credentials: true,
 };
 app.use(cors(corsOptions));
@@ -50,7 +51,8 @@ app.use("/api/auth", authRoutes);
 app.use("/api/orders", authenticateJWT, orderRoutes);
 app.use("/api/riders", authenticateJWT, riderRoutes);
 app.use("/api/support", authenticateJWT, supportRoutes);
-app.use("/api/payments", authenticateJWT, paymentRoutes);
+// Payment webhook authenticates via HMAC-SHA256 (X-Signature), not user JWT.
+app.use("/api/payments", paymentRoutes);
 app.use("/api/eval", authenticateJWT, evaluationRoutes);
 
 // 404 handler
@@ -61,29 +63,14 @@ app.use(errorHandler);
 
 const server = http.createServer(app);
 
-// Initialize Socket.IO
+// Initialize authenticated Socket.IO server
 const io = new Server(server, {
   cors: {
     origin: corsOptions.origin,
     methods: ["GET", "POST"],
   },
 });
-
-io.on("connection", (socket) => {
-  console.log("Client connected:", socket.id);
-
-  socket.on("join-order", (orderId) => {
-    socket.join(`order:${orderId}`);
-  });
-
-  socket.on("leave-order", (orderId) => {
-    socket.leave(`order:${orderId}`);
-  });
-
-  socket.on("disconnect", () => {
-    console.log("Client disconnected:", socket.id);
-  });
-});
+initTrackingSocket(io);
 
 export { app, server, io };
 export default app;
