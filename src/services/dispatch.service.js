@@ -120,6 +120,134 @@ export async function publishPendingDispatchEvents({ limit = 25, queue } = {}) {
   return { attempted: pending.length, published, failed };
 }
 
+/** Order statuses where a rider is actively holding an assigned order. */
+export const ACTIVE_ASSIGNED_ORDER_STATUSES = Object.freeze([
+  OrderStatus.ACCEPTED,
+  OrderStatus.READY,
+  OrderStatus.PICKED_UP,
+]);
+
+/**
+ * Reconciles READY orders whose DispatchOutbox record was never created
+ * (e.g., process crashed or DB write failed between Order READY update and outbox upsert).
+ * Uses a grace window (`graceMs`) so it never races with in-flight HTTP requests.
+ * Only touches orders with `{ status: READY, rider: null, dispatchStatus: PENDING }`.
+ * @param {object} [options]
+ * @param {number} [options.limit]
+ * @param {number} [options.graceMs]
+ * @param {Date} [options.now]
+ * @param {object} [options.queue]
+ * @returns {Promise<{ scanned: number, recovered: number, failed: number }>}
+ */
+export async function reconcileMissingDispatchOutbox({
+  limit = 25,
+  graceMs = 5000,
+  now = new Date(),
+  queue,
+} = {}) {
+  const cutoff = new Date(now.getTime() - graceMs);
+  const orphanedOrders = await Order.find({
+    status: OrderStatus.READY,
+    rider: null,
+    dispatchStatus: DispatchStatus.PENDING,
+    updatedAt: { $lte: cutoff },
+  })
+    .select("_id")
+    .limit(limit);
+
+  let recovered = 0;
+  let failed = 0;
+
+  for (const order of orphanedOrders) {
+    const existingOutbox = await DispatchOutbox.findOne({ order: order._id }).select("_id status");
+    if (existingOutbox && existingOutbox.status === OutboxStatus.PUBLISHED) {
+      continue;
+    }
+    const result = await triggerOrderDispatch(order._id, { queue });
+    if (result.enqueued) recovered += 1;
+    else failed += 1;
+  }
+
+  return { scanned: orphanedOrders.length, recovered, failed };
+}
+
+/**
+ * Safely reconciles rider capacity leaked by hard crashes between
+ * Step 1 (capacity increment), Step 2 (offer claim), and Step 3 (order assignment).
+ *
+ * Guarantees:
+ * - Never decrements `activeOrders` below the rider's actual assigned active Order count.
+ * - Uses conditional update matching the observed `activeOrders` so concurrent accepts win cleanly.
+ * - Ignores documents updated within `graceMs` so in-flight accept requests are never disrupted.
+ * - Expires orphaned ACCEPTED offers whose Order was never assigned (`rider: null`).
+ *
+ * @param {object} [options]
+ * @param {number} [options.graceMs]
+ * @param {Date} [options.now]
+ * @param {number} [options.limit]
+ * @returns {Promise<{ ridersReconciled: number, offersRecovered: number }>}
+ */
+export async function reconcileRiderCapacity({
+  graceMs = 10_000,
+  now = new Date(),
+  limit = 50,
+} = {}) {
+  const cutoff = new Date(now.getTime() - graceMs);
+
+  // 1. Recover orphaned ACCEPTED offers older than graceMs whose order is still unassigned.
+  const staleAcceptedOffers = await RiderOffer.find({
+    status: OfferStatus.ACCEPTED,
+    updatedAt: { $lte: cutoff },
+  })
+    .select("_id order rider")
+    .limit(limit);
+
+  let offersRecovered = 0;
+  for (const offer of staleAcceptedOffers) {
+    const order = await Order.findById(offer.order).select("_id rider");
+    if (!order || !order.rider || order.rider.toString() !== offer.rider.toString()) {
+      const flipped = await RiderOffer.findOneAndUpdate(
+        { _id: offer._id, status: OfferStatus.ACCEPTED },
+        { $set: { status: OfferStatus.EXPIRED, respondedAt: now } },
+        { returnDocument: "after" }
+      );
+      if (flipped) offersRecovered += 1;
+    }
+  }
+
+  // 2. Reconcile riders whose activeOrders exceeds actual assigned active orders in MongoDB.
+  const riders = await Rider.find({
+    activeOrders: { $gt: 0 },
+    updatedAt: { $lte: cutoff },
+  })
+    .select("_id activeOrders status")
+    .limit(limit);
+
+  let ridersReconciled = 0;
+  for (const rider of riders) {
+    const actualActive = await Order.countDocuments({
+      rider: rider._id,
+      status: { $in: ACTIVE_ASSIGNED_ORDER_STATUSES },
+    });
+
+    if (rider.activeOrders > actualActive) {
+      const update = { activeOrders: actualActive };
+      if (actualActive === 0 && rider.status === RiderStatus.BUSY) {
+        update.status = RiderStatus.AVAILABLE;
+      }
+
+      const fixed = await Rider.findOneAndUpdate(
+        { _id: rider._id, activeOrders: rider.activeOrders },
+        { $set: update },
+        { returnDocument: "after" }
+      );
+      if (fixed) ridersReconciled += 1;
+    }
+  }
+
+  return { ridersReconciled, offersRecovered };
+}
+
 /**
  * Selects nearby eligible riders for an order:
  * 1. Discovers fresh candidates from Redis GEO via Phase 4 service.

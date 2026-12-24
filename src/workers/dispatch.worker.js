@@ -18,6 +18,8 @@ import {
   processDispatchJob,
   processOfferExpiryJob,
   publishPendingDispatchEvents,
+  reconcileMissingDispatchOutbox,
+  reconcileRiderCapacity,
 } from "../services/dispatch.service.js";
 
 const MONGODB_URI = process.env.MONGODB_URI || "mongodb://127.0.0.1:27017/tomato-live";
@@ -76,11 +78,13 @@ async function startWorker() {
     console.error(`Job ${job?.name} (${job?.id}) failed:`, err.message);
   });
 
-  // Periodically retry any DispatchOutbox events that could not be enqueued during Redis blips.
+  // Periodically reconcile orphaned READY orders, retry pending outbox events,
+  // and reclaim rider capacity leaked by hard process crashes.
   outboxTimer = setInterval(() => {
-    publishPendingDispatchEvents({ limit: 25 }).catch((err) =>
-      console.error("Outbox publisher error:", err.message)
-    );
+    reconcileMissingDispatchOutbox({ limit: 25 })
+      .then(() => publishPendingDispatchEvents({ limit: 25 }))
+      .then(() => reconcileRiderCapacity({ limit: 50 }))
+      .catch((err) => console.error("Dispatch reconciliation error:", err.message));
   }, 5000);
 
   process.on("SIGTERM", () => shutdown("SIGTERM"));
