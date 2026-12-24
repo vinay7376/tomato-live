@@ -8,7 +8,9 @@
 import mongoose from "mongoose";
 import { Router } from "express";
 import { Rider, RiderStatus } from "../models/Rider.model.js";
+import { RiderOffer, OFFER_STATUSES } from "../models/RiderOffer.model.js";
 import { authenticateJWT, isRider } from "../middleware/auth.middleware.js";
+import { acceptRiderOffer } from "../services/dispatch.service.js";
 import {
   removeRiderLocationGeo,
   updateRiderLocationGeo,
@@ -114,66 +116,147 @@ router.post("/:id/location", authenticateJWT, isRider, async (req, res, next) =>
 
 /**
  * POST /api/riders/:id/offers/:offerId/accept
- * Scaffold preserved from Phase 1 (dispatch & atomic assignment belong to Phase 5).
+ * Atomically accepts a PENDING, unexpired offer belonging to the authenticated rider.
+ * Enforces rider capacity and single-rider order ownership.
  */
-router.post("/:id/offers/:offerId/accept", authenticateJWT, async (req, res) => {
+router.post("/:id/offers/:offerId/accept", authenticateJWT, isRider, async (req, res, next) => {
   try {
     const { id, offerId } = req.params;
-
-    const rider = await Rider.findById(id);
-
-    if (!rider) {
-      return res.status(404).json({ message: "Rider not found" });
-    }
-
-    if (rider.status === "busy" && rider.currentOrderId) {
+    if (!mongoose.isValidObjectId(id) || !mongoose.isValidObjectId(offerId)) {
       return res.status(400).json({
-        message: "Rider already has an active order. Cannot accept new offer.",
+        message: "Invalid rider ID or offer ID format",
+        code: "INVALID_ID",
       });
     }
 
-    rider.status = "busy";
-    rider.currentOrderId = offerId;
-    rider.activeOrders += 1;
+    const result = await acceptRiderOffer({
+      riderId: id,
+      offerId,
+      userId: req.user.id,
+    });
 
-    await rider.save();
-
-    res.json({
-      message: "Rider offer accepted successfully",
+    return res.status(200).json({
+      message: result.idempotentReplay
+        ? "Offer already accepted (idempotent replay)"
+        : "Rider offer accepted successfully",
+      idempotentReplay: result.idempotentReplay,
+      offer: {
+        id: result.offer._id.toString(),
+        orderId: result.offer.order.toString(),
+        riderId: result.offer.rider.toString(),
+        status: result.offer.status,
+        attemptNumber: result.offer.attemptNumber,
+        respondedAt: result.offer.respondedAt,
+      },
+      order: {
+        id: result.order._id.toString(),
+        orderNumber: result.order.orderNumber,
+        status: result.order.status,
+        dispatchStatus: result.order.dispatchStatus,
+        riderId: result.order.rider?.toString() ?? null,
+      },
       rider: {
-        id: rider._id,
-        status: rider.status,
-        activeOrders: rider.activeOrders,
+        id: result.rider._id.toString(),
+        status: result.rider.status,
+        activeOrders: result.rider.activeOrders,
+        capacity: result.rider.capacity,
       },
     });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return next(error);
   }
 });
 
 /**
  * GET /api/riders/:id/offers
- * Scaffold preserved from Phase 1 (dispatch & offer expiry belong to Phase 5).
+ * Returns paginated offers belonging strictly to the authenticated rider.
+ * Supports optional `?status=PENDING|ACCEPTED|EXPIRED|REJECTED&page=1&limit=20`.
  */
-router.get("/:id/offers", authenticateJWT, async (req, res) => {
+router.get("/:id/offers", authenticateJWT, isRider, async (req, res, next) => {
   try {
     const { id } = req.params;
-
-    const rider = await Rider.findById(id).populate("currentOrderId");
-
-    if (!rider) {
-      return res.status(404).json({ message: "Rider not found" });
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({
+        message: "Invalid rider ID format",
+        code: "INVALID_ID",
+      });
     }
 
-    res.json({
-      riderId: rider._id,
+    const rider = await Rider.findById(id).select("_id user status activeOrders capacity");
+    if (!rider) {
+      return res.status(404).json({
+        message: "Rider profile not found",
+        code: "RIDER_NOT_FOUND",
+      });
+    }
+
+    if (rider.user.toString() !== req.user.id) {
+      return res.status(403).json({
+        message: "You are not authorized to view another rider's offers",
+        code: "FORBIDDEN",
+      });
+    }
+
+    const filter = { rider: rider._id };
+    if (req.query.status !== undefined) {
+      const requestedStatus = String(req.query.status).toUpperCase();
+      if (!OFFER_STATUSES.includes(requestedStatus)) {
+        return res.status(400).json({
+          message: `Invalid status filter. Allowed: ${OFFER_STATUSES.join(", ")}`,
+          code: "VALIDATION_ERROR",
+        });
+      }
+      filter.status = requestedStatus;
+    }
+
+    const page = Math.max(1, Number.parseInt(String(req.query.page ?? "1"), 10) || 1);
+    const limit = Math.min(
+      50,
+      Math.max(1, Number.parseInt(String(req.query.limit ?? "20"), 10) || 20)
+    );
+    const skip = (page - 1) * limit;
+
+    const [offers, total] = await Promise.all([
+      RiderOffer.find(filter)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .populate("order", "orderNumber status totalAmount pickupLocation dispatchStatus"),
+      RiderOffer.countDocuments(filter),
+    ]);
+
+    return res.status(200).json({
+      riderId: rider._id.toString(),
       status: rider.status,
-      currentOrder: rider.currentOrderId,
       activeOrders: rider.activeOrders,
       capacity: rider.capacity,
+      offers: offers.map((offer) => ({
+        id: offer._id.toString(),
+        status: offer.status,
+        attemptNumber: offer.attemptNumber,
+        distanceKm: offer.distanceKm,
+        offeredAt: offer.offeredAt,
+        expiresAt: offer.expiresAt,
+        respondedAt: offer.respondedAt,
+        order: offer.order
+          ? {
+              id: offer.order._id.toString(),
+              orderNumber: offer.order.orderNumber,
+              status: offer.order.status,
+              totalAmount: offer.order.totalAmount,
+              dispatchStatus: offer.order.dispatchStatus,
+            }
+          : null,
+      })),
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit),
+      },
     });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return next(error);
   }
 });
 
