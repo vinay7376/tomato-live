@@ -138,5 +138,45 @@ Response (`200 OK`):
 - `GET /api/riders/:id/offers` — Paginated offers for the authenticated rider (`?status=PENDING&page=1&limit=20`).
 - `POST /api/riders/:id/offers/:offerId/accept` — Atomically accepts a `PENDING`, unexpired offer.
 
+## Real-Time Tracking (Phase 6 — Socket.IO)
+
+### Socket Authentication
+Connect with a valid JWT via `socket.handshake.auth.token`:
+```js
+import { io } from "socket.io-client";
+const socket = io("http://localhost:3000", { auth: { token: "<jwt>" } });
+```
+Deleted, inactive, invalid, or expired tokens are rejected during handshake.
+
+### Order Tracking Rooms & Events
+- **Subscribe:** `socket.emit("tracking:join", orderId, (ack) => ...)` (also supports `join-order`).
+  - Authorized strictly server-side for the owning customer, owning restaurant, assigned rider, or admin.
+  - Room format: `order:<orderId>`.
+  - Returns & emits `tracking:snapshot` immediately on join (and after reconnect) with current status, payment status, latest rider location, and approximate ETA.
+- **Live events:**
+  - `rider:location` — `{ orderId, riderId, location, eta, timestamp }` broadcast strictly to the rider's active assigned orders.
+  - `order:status` — `{ orderId, orderNumber, status, previousStatus, paymentStatus, dispatchStatus, timestamp }` emitted only after DB persistence succeeds.
+- **REST snapshot:** `GET /api/orders/:id/track` (JWT + strict ownership/IDOR protection).
+
+### Approximate ETA
+Uses straight-line (Haversine) distance and `ETA_AVERAGE_SPEED_KMH` (default `25` km/h). Clearly labeled `basis: "straight-line-approximate"`. Does not include road routing or live traffic, and returns `null` when coordinates are unavailable.
+
+## Signed Payment Webhook (Phase 6)
+
+- **Endpoint:** `POST /api/payments/webhook` (authenticated via HMAC-SHA256, NOT user JWT).
+- **Header:** `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256>`
+- **Signature formula:** `HMAC_SHA256(WEBHOOK_SECRET, "<t>.<exact raw request body>")`
+- **Replay protection:** `WEBHOOK_TOLERANCE_SECONDS` (default `300` seconds).
+- **Test secret (`.env.example`):** `whsec_aiopen_r2_test`
+- **Payload:**
+```json
+{
+  "id": "evt_123",
+  "type": "payment.succeeded",
+  "data": { "order_id": "<orderId>", "amount": 500 }
+}
+```
+- **Idempotency & recovery:** Processed event IDs are stored in MongoDB (`PaymentWebhookEvent`) with a unique index on `eventId`. Duplicate deliveries return `200 { duplicate: true }`. Failed or stale `PROCESSING` events can be safely retried.
+
 ## License
 MIT
