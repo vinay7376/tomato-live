@@ -4,7 +4,9 @@
   "type": "module",
   "scripts": {
     "test": "vitest run",
-    "dev": "node src/server.js"
+    "dev": "node src/server.js",
+    "start": "node src/server.js",
+    "worker": "node src/workers/dispatch.worker.js"
   },
   "keywords": [],
   "author": "",

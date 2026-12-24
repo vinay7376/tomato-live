@@ -1,0 +1,85 @@
+/**
+ * Centralized dispatch configuration values read from environment variables.
+ * Keeps all timeouts, radii, capacities, and BullMQ Redis settings in one place.
+ * @module config/dispatch.config
+ */
+
+export const DISPATCH_QUEUE_NAME = "order-dispatch";
+
+export const DISPATCH_JOB_NAMES = Object.freeze({
+  DISPATCH_ORDER: "dispatch-order",
+  EXPIRE_OFFER: "expire-offer",
+});
+
+/**
+ * Returns the configured rider offer expiration window in seconds (default: 30s).
+ * @returns {number}
+ */
+export function getOfferTimeoutSeconds() {
+  const val = Number(process.env.RIDER_OFFER_TIMEOUT_SECONDS);
+  return Number.isFinite(val) && val > 0 ? val : 30;
+}
+
+/**
+ * Returns the configured maximum active orders allowed per rider (default: 2).
+ * @returns {number}
+ */
+export function getMaxActiveOrdersPerRider() {
+  const val = Number(process.env.RIDER_MAX_ACTIVE_ORDERS);
+  return Number.isFinite(val) && val > 0 ? Math.floor(val) : 2;
+}
+
+/**
+ * Returns the configured nearby rider search radius in km (default: 5km).
+ * @returns {number}
+ */
+export function getDispatchSearchRadiusKm() {
+  const val = Number(process.env.RIDER_SEARCH_RADIUS_KM);
+  return Number.isFinite(val) && val > 0 ? val : 5;
+}
+
+/**
+ * Builds BullMQ-compatible Redis connection options from BULLMQ_REDIS_URL or REDIS_URL.
+ * Sets `maxRetriesPerRequest: null` as required by BullMQ workers.
+ * @param {string} [redisUrl]
+ * @returns {object}
+ */
+export function getBullMQConnectionOptions(
+  redisUrl = process.env.BULLMQ_REDIS_URL || process.env.REDIS_URL || "redis://127.0.0.1:6379"
+) {
+  const parsed = new URL(redisUrl);
+  const options = {
+    host: parsed.hostname || "127.0.0.1",
+    port: parsed.port ? Number(parsed.port) : 6379,
+    maxRetriesPerRequest: null,
+  };
+
+  if (parsed.username) options.username = decodeURIComponent(parsed.username);
+  if (parsed.password) options.password = decodeURIComponent(parsed.password);
+  if (parsed.pathname && parsed.pathname.length > 1) {
+    const db = Number(parsed.pathname.slice(1));
+    if (Number.isInteger(db) && db >= 0) options.db = db;
+  }
+  if (parsed.protocol === "rediss:") options.tls = {};
+
+  return options;
+}
+
+/**
+ * Default BullMQ job retry and retention policy.
+ */
+export const DEFAULT_JOB_OPTIONS = Object.freeze({
+  attempts: 3,
+  backoff: {
+    type: "exponential",
+    delay: 1000,
+  },
+  removeOnComplete: {
+    age: 3600,
+    count: 1000,
+  },
+  removeOnFail: {
+    age: 86400,
+    count: 1000,
+  },
+});
