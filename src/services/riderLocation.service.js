@@ -144,3 +144,59 @@ export async function getRiderLastSeen(riderId, { redis } = {}) {
   const parsed = new Date(raw);
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
+
+/**
+ * Determines whether a rider is considered online based on their last-seen UTC timestamp.
+ * - Missing or invalid timestamp => offline (false).
+ * - Elapsed time <= thresholdSeconds (default 60s) => online (true).
+ * - Elapsed time > thresholdSeconds => offline (false).
+ * @param {Date | string | null | undefined} lastSeen
+ * @param {object} [options]
+ * @param {Date} [options.now] - Reference server UTC time
+ * @param {number} [options.thresholdSeconds]
+ * @returns {boolean}
+ */
+export function isRiderOnline(
+  lastSeen,
+  { now = new Date(), thresholdSeconds = getOfflineThresholdSeconds() } = {}
+) {
+  if (!lastSeen) return false;
+  const seenDate = lastSeen instanceof Date ? lastSeen : new Date(lastSeen);
+  if (Number.isNaN(seenDate.getTime())) return false;
+
+  const elapsedMs = now.getTime() - seenDate.getTime();
+  return elapsedMs <= thresholdSeconds * 1000;
+}
+
+/**
+ * Filters a list of Redis GEO candidates down to riders whose Redis last-seen timestamp is fresh.
+ * @param {Array<{ riderId: string, distanceKm: number }>} candidates
+ * @param {object} [options]
+ * @param {Date} [options.now]
+ * @param {number} [options.thresholdSeconds]
+ * @param {object} [options.redis]
+ * @returns {Promise<Array<{ riderId: string, distanceKm: number, lastSeen: string }>>}
+ */
+export async function filterOnlineRiderCandidates(
+  candidates,
+  { now = new Date(), thresholdSeconds = getOfflineThresholdSeconds(), redis } = {}
+) {
+  if (!Array.isArray(candidates) || candidates.length === 0) {
+    return [];
+  }
+
+  const client = requireRedisClient(redis);
+  const fresh = [];
+
+  for (const candidate of candidates) {
+    const lastSeen = await getRiderLastSeen(candidate.riderId, { redis: client });
+    if (isRiderOnline(lastSeen, { now, thresholdSeconds })) {
+      fresh.push({
+        ...candidate,
+        lastSeen: lastSeen.toISOString(),
+      });
+    }
+  }
+
+  return fresh;
+}
