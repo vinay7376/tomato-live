@@ -5,7 +5,9 @@
  * @module services/riderLocation.service
  */
 
+import mongoose from "mongoose";
 import { getRedisClient } from "../config/redis.js";
+import { Rider, RiderStatus } from "../models/Rider.model.js";
 
 /** Centralized Redis key storing all rider coordinates via GEOADD/GEOSEARCH. */
 export const RIDER_GEO_KEY = "riders:geo";
@@ -199,4 +201,79 @@ export async function filterOnlineRiderCandidates(
   }
 
   return fresh;
+}
+
+/**
+ * Discovers nearby eligible riders for a given restaurant/order coordinate:
+ * 1. Queries Redis GEO for candidates within `radiusKm` sorted nearest-first.
+ * 2. Excludes stale candidates whose last-seen timestamp is older than `thresholdSeconds`.
+ * 3. Verifies remaining candidates in MongoDB (authoritative source of truth),
+ *    excluding deleted or offline riders.
+ *
+ * Deliberately does NOT assign orders or create dispatch offers (Phase 5 scope).
+ * @param {object} params
+ * @param {number} params.latitude
+ * @param {number} params.longitude
+ * @param {number} [params.radiusKm]
+ * @param {number} [params.count]
+ * @param {Date} [params.now]
+ * @param {number} [params.thresholdSeconds]
+ * @param {object} [params.redis]
+ * @param {object} [params.riderModel]
+ * @returns {Promise<Array<{ riderId: string, distanceKm: number, lastSeen: string }>>}
+ */
+export async function discoverNearbyEligibleRiders({
+  latitude,
+  longitude,
+  radiusKm = getDefaultSearchRadiusKm(),
+  count = 50,
+  now = new Date(),
+  thresholdSeconds = getOfflineThresholdSeconds(),
+  redis,
+  riderModel = Rider,
+}) {
+  const geoCandidates = await findNearbyRiderCandidates(longitude, latitude, {
+    radiusKm,
+    count,
+    redis,
+  });
+
+  if (geoCandidates.length === 0) {
+    return [];
+  }
+
+  const onlineCandidates = await filterOnlineRiderCandidates(geoCandidates, {
+    now,
+    thresholdSeconds,
+    redis,
+  });
+
+  if (onlineCandidates.length === 0) {
+    return [];
+  }
+
+  const validIds = onlineCandidates
+    .map((c) => c.riderId)
+    .filter((id) => mongoose.isValidObjectId(id));
+
+  if (validIds.length === 0) {
+    return [];
+  }
+
+  const dbRiders = await riderModel
+    .find({
+      _id: { $in: validIds },
+      status: { $ne: RiderStatus.OFFLINE },
+    })
+    .select("_id status");
+
+  const eligibleIdSet = new Set(dbRiders.map((r) => r._id.toString()));
+
+  return onlineCandidates
+    .filter((candidate) => eligibleIdSet.has(candidate.riderId))
+    .map(({ riderId, distanceKm, lastSeen }) => ({
+      riderId,
+      distanceKm,
+      lastSeen,
+    }));
 }
