@@ -46,6 +46,12 @@ export const createOrderSchema = z.object({
     .array(orderItemSchema, { required_error: "Items are required" })
     .min(1, "Order must contain at least one item")
     .max(50, "Order cannot contain more than 50 line items"),
+  pickupLocation: z
+    .object({
+      latitude: z.number().finite().min(-90).max(90),
+      longitude: z.number().finite().min(-180).max(180),
+    })
+    .optional(),
 });
 
 /**

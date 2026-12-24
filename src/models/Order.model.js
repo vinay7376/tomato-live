@@ -40,6 +40,21 @@ export const PaymentStatus = Object.freeze({
 export const PAYMENT_STATUSES = Object.freeze(Object.values(PaymentStatus));
 
 /**
+ * Asynchronous dispatch states tracked on an order.
+ * @readonly
+ */
+export const DispatchStatus = Object.freeze({
+  NONE: "NONE",
+  PENDING: "PENDING",
+  DISPATCHING: "DISPATCHING",
+  ASSIGNED: "ASSIGNED",
+  NO_RIDER_AVAILABLE: "NO_RIDER_AVAILABLE",
+  FAILED: "FAILED",
+});
+
+export const DISPATCH_STATUSES = Object.freeze(Object.values(DispatchStatus));
+
+/**
  * Explicit allowed transitions for the order state machine.
  * DELIVERED and CANCELLED are terminal states.
  */
@@ -93,6 +108,36 @@ const orderItemSchema = new Schema(
       type: Number,
       required: [true, "Item price is required"],
       min: [0.01, "Item price must be greater than 0"],
+    },
+  },
+  { _id: false }
+);
+
+const pickupPointSchema = new Schema(
+  {
+    type: {
+      type: String,
+      enum: ["Point"],
+      required: true,
+    },
+    coordinates: {
+      type: [Number],
+      required: true,
+      validate: {
+        validator: (coords) => {
+          if (!Array.isArray(coords) || coords.length !== 2) return false;
+          const [lon, lat] = coords;
+          return (
+            Number.isFinite(lon) &&
+            Number.isFinite(lat) &&
+            lon >= -180 &&
+            lon <= 180 &&
+            lat >= -90 &&
+            lat <= 90
+          );
+        },
+        message: "pickupLocation coordinates must be [longitude, latitude]",
+      },
     },
   },
   { _id: false }
@@ -156,6 +201,21 @@ const orderSchema = new Schema(
       type: String,
       trim: true,
       maxlength: [128, "Idempotency-Key must be at most 128 characters"],
+    },
+    pickupLocation: {
+      type: pickupPointSchema,
+      default: undefined,
+    },
+    dispatchStatus: {
+      type: String,
+      enum: DISPATCH_STATUSES,
+      default: DispatchStatus.NONE,
+      required: true,
+    },
+    dispatchFailureReason: {
+      type: String,
+      trim: true,
+      default: null,
     },
     cancellationReason: {
       type: String,

@@ -8,10 +8,11 @@
 import crypto from "crypto";
 import mongoose from "mongoose";
 import { Router } from "express";
-import { Order, OrderStatus, PaymentStatus } from "../models/Order.model.js";
+import { DispatchStatus, Order, OrderStatus, PaymentStatus } from "../models/Order.model.js";
 import { Rider } from "../models/Rider.model.js";
 import { User, UserRole } from "../models/User.model.js";
 import { authenticateJWT, isCustomer } from "../middleware/auth.middleware.js";
+import { triggerOrderDispatch } from "../services/dispatch.service.js";
 import {
   calculateOrderTotal,
   createOrderSchema,
@@ -47,9 +48,13 @@ function serializeOrder(order) {
     rider: data.rider ?? null,
     items: data.items,
     totalAmount: data.totalAmount,
+    dispatchStatus: data.dispatchStatus ?? DispatchStatus.NONE,
     createdAt: data.createdAt,
     updatedAt: data.updatedAt,
   };
+
+  if (data.pickupLocation) serialized.pickupLocation = data.pickupLocation;
+  if (data.dispatchFailureReason) serialized.dispatchFailureReason = data.dispatchFailureReason;
 
   if (data.cancellationReason) serialized.cancellationReason = data.cancellationReason;
   if (data.cancelledBy) serialized.cancelledBy = data.cancelledBy;
@@ -178,7 +183,7 @@ router.post("/", authenticateJWT, isCustomer, async (req, res, next) => {
       }
     }
 
-    const { restaurantId, items } = parsed.data;
+    const { restaurantId, items, pickupLocation } = parsed.data;
 
     const restaurant = await User.findOne({
       _id: restaurantId,
@@ -203,6 +208,14 @@ router.post("/", authenticateJWT, isCustomer, async (req, res, next) => {
       totalAmount,
       status: OrderStatus.PLACED,
       paymentStatus: PaymentStatus.PENDING,
+      ...(pickupLocation
+        ? {
+            pickupLocation: {
+              type: "Point",
+              coordinates: [pickupLocation.longitude, pickupLocation.latitude],
+            },
+          }
+        : {}),
       ...(idempotencyKey ? { idempotencyKey } : {}),
     });
 
@@ -292,6 +305,10 @@ router.post("/:id/status", authenticateJWT, async (req, res, next) => {
     }
 
     const updateFields = { status: nextStatus };
+    if (nextStatus === OrderStatus.READY) {
+      updateFields.dispatchStatus = DispatchStatus.PENDING;
+      updateFields.dispatchFailureReason = null;
+    }
     if (nextStatus === OrderStatus.CANCELLED) {
       updateFields.cancelledAt = new Date();
       updateFields.cancelledBy = req.user.id;
@@ -310,6 +327,11 @@ router.post("/:id/status", authenticateJWT, async (req, res, next) => {
         message: "Order status was modified concurrently. Please retry.",
         code: "ORDER_STATE_CONFLICT",
       });
+    }
+
+    // Record outbox event and attempt async BullMQ enqueue without blocking assignment.
+    if (nextStatus === OrderStatus.READY) {
+      await triggerOrderDispatch(updatedOrder._id);
     }
 
     return res.status(200).json({
