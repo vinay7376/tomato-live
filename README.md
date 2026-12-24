@@ -71,5 +71,53 @@ src/
 6. Signed payment webhook with HMAC-SHA256
 7. Support ticket system with database-backed status
 
+## Rider Location & Redis GEO (Phase 4)
+
+### Redis Key Structure
+- `riders:geo` — Redis GEO sorted set storing active rider positions (`[longitude, latitude]`).
+- `rider:lastSeen:<riderId>` — Server-generated UTC ISO timestamp of the rider's last location ping.
+
+### GeoJSON Coordinate Format (MongoDB)
+MongoDB stores rider coordinates in GeoJSON order (`[longitude, latitude]`):
+```json
+{
+  "type": "Point",
+  "coordinates": [77.5946, 12.9716]
+}
+```
+Riders without a location ping have no `currentLocation` field (no fake default coordinates), so the `2dsphere` index cleanly ignores them.
+
+### Location Update Endpoint
+`POST /api/riders/:id/location` (requires `Authorization: Bearer <rider_jwt>`, rider may only update their own profile)
+
+Request body (recommended ping interval: every **5 seconds**):
+```json
+{
+  "latitude": 12.9716,
+  "longitude": 77.5946
+}
+```
+
+Response (`200 OK`):
+```json
+{
+  "message": "Rider location updated successfully",
+  "rider": {
+    "id": "<riderId>",
+    "status": "available",
+    "location": {
+      "type": "Point",
+      "coordinates": [77.5946, 12.9716]
+    },
+    "lastLocationUpdate": "2026-12-24T15:00:00.000Z"
+  }
+}
+```
+
+### Online / Offline Threshold & Nearby Discovery
+- Riders are considered **online** if their last-seen UTC timestamp is within **60 seconds** (`RIDER_OFFLINE_THRESHOLD_SECONDS=60`). Older or missing timestamps are treated as **offline**.
+- `discoverNearbyEligibleRiders()` queries Redis GEO within `RIDER_SEARCH_RADIUS_KM` (default `5` km), filters out stale entries, and verifies remaining riders in MongoDB (excluding deleted or `offline` riders).
+- Redis is used strictly for candidate discovery; MongoDB remains the authoritative source of truth.
+
 ## License
 MIT

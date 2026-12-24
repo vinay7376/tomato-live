@@ -1,16 +1,34 @@
 /**
  * Server Bootstrap for Tomato Live Backend
- * Connects to MongoDB (and Redis optionally), then starts the HTTP + Socket.IO server.
+ * Connects to MongoDB and Redis, starts HTTP + Socket.IO server,
+ * and handles graceful shutdown on SIGTERM/SIGINT.
  * @module server
  */
 
 import "dotenv/config";
 import mongoose from "mongoose";
-import { createClient } from "redis";
 import { server } from "./app.js";
+import { connectRedis, disconnectRedis } from "./config/redis.js";
 
 const PORT = process.env.PORT || 3000;
 const MONGODB_URI = process.env.MONGODB_URI || "mongodb://127.0.0.1:27017/tomato-live";
+
+let shuttingDown = false;
+
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`Received ${signal}. Shutting down gracefully...`);
+
+  await new Promise((resolve) => server.close(resolve));
+  await disconnectRedis().catch((err) => console.error("Redis disconnect error:", err.message));
+  await mongoose.disconnect().catch((err) => console.error("MongoDB disconnect error:", err.message));
+
+  process.exit(0);
+}
+
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
 
 async function startServer() {
   try {
@@ -21,12 +39,9 @@ async function startServer() {
     process.exit(1);
   }
 
-  // Optional Redis bootstrap (full GEO/BullMQ features belong to later phases).
   if (process.env.REDIS_URL) {
     try {
-      const client = createClient({ url: process.env.REDIS_URL });
-      client.on("error", (err) => console.error("Redis client error:", err.message));
-      await client.connect();
+      await connectRedis(process.env.REDIS_URL);
       console.log("Redis connected");
     } catch (err) {
       console.error("Redis connection error:", err.message);
