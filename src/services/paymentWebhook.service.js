@@ -143,6 +143,23 @@ export async function processPaymentWebhookEvent({
 
     if (type === "payment.succeeded") {
       if (order.paymentStatus === PaymentStatus.PAID) {
+        // Crash-recovery path: same winning event ID retried after Order became PAID
+        // but before PaymentWebhookEvent was marked PROCESSED.
+        if (order.paymentEventId && order.paymentEventId === eventId) {
+          await PaymentWebhookEvent.findByIdAndUpdate(record._id, {
+            $set: { status: WebhookEventStatus.PROCESSED, processedAt: now, lastError: null },
+          });
+          return {
+            received: true,
+            duplicate: true,
+            recovered: true,
+            eventId,
+            type,
+            orderId: order._id.toString(),
+            paymentStatus: order.paymentStatus,
+          };
+        }
+
         await PaymentWebhookEvent.findByIdAndUpdate(record._id, {
           $set: { status: WebhookEventStatus.IGNORED, lastError: "Order already paid", processedAt: now },
         });
@@ -166,18 +183,34 @@ export async function processPaymentWebhookEvent({
         throw createAppError("Payment amount does not match order total", 400, "AMOUNT_MISMATCH");
       }
 
-      // Atomic conditional update ensures only one concurrent payment.succeeded can mark PAID.
+      // Single-document atomic update stores both paymentStatus and winning paymentEventId together.
       const updatedOrder = await Order.findOneAndUpdate(
         {
           _id: order._id,
           status: { $ne: OrderStatus.CANCELLED },
           paymentStatus: { $in: [PaymentStatus.PENDING, PaymentStatus.FAILED] },
         },
-        { $set: { paymentStatus: PaymentStatus.PAID } },
+        { $set: { paymentStatus: PaymentStatus.PAID, paymentEventId: eventId } },
         { returnDocument: "after" }
       );
 
       if (!updatedOrder) {
+        const latest = await Order.findById(order._id).select("paymentStatus paymentEventId");
+        if (latest?.paymentStatus === PaymentStatus.PAID && latest.paymentEventId === eventId) {
+          await PaymentWebhookEvent.findByIdAndUpdate(record._id, {
+            $set: { status: WebhookEventStatus.PROCESSED, processedAt: now, lastError: null },
+          });
+          return {
+            received: true,
+            duplicate: true,
+            recovered: true,
+            eventId,
+            type,
+            orderId: order._id.toString(),
+            paymentStatus: latest.paymentStatus,
+          };
+        }
+
         await PaymentWebhookEvent.findByIdAndUpdate(record._id, {
           $set: { status: WebhookEventStatus.IGNORED, lastError: "Concurrent payment state change", processedAt: now },
         });

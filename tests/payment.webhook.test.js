@@ -351,4 +351,62 @@ describe("Phase 6: Signed Payment Webhook (POST /api/payments/webhook)", () => {
     expect(recovered.status).toBe(200);
     expect(recovered.body.paymentStatus).toBe(PaymentStatus.PAID);
   });
+
+  it("recovers cleanly when process crashes AFTER Order becomes PAID (same paymentEventId) and rejects different event IDs", async () => {
+    const order = await createTestOrder({
+      paymentStatus: PaymentStatus.PAID,
+      paymentEventId: "evt_crash_win_1",
+    });
+
+    await PaymentWebhookEvent.create({
+      eventId: "evt_crash_win_1",
+      type: "payment.succeeded",
+      orderId: order._id.toString(),
+      status: WebhookEventStatus.PROCESSING,
+    });
+    await PaymentWebhookEvent.collection.updateOne(
+      { eventId: "evt_crash_win_1" },
+      { $set: { updatedAt: new Date(Date.now() - 60_000) } }
+    );
+
+    // Retry with the SAME winning event ID -> 200 duplicate/recovered, event marked PROCESSED!
+    const sameBody = JSON.stringify({
+      id: "evt_crash_win_1",
+      type: "payment.succeeded",
+      data: { order_id: order._id.toString(), amount: 500 },
+    });
+    const retryRes = await request(app)
+      .post("/api/payments/webhook")
+      .set("Content-Type", "application/json")
+      .set("X-Signature", signRawBody(sameBody))
+      .send(sameBody);
+
+    expect(retryRes.status).toBe(200);
+    expect(retryRes.body).toMatchObject({
+      received: true,
+      duplicate: true,
+      recovered: true,
+      eventId: "evt_crash_win_1",
+      paymentStatus: PaymentStatus.PAID,
+    });
+    expect((await PaymentWebhookEvent.findOne({ eventId: "evt_crash_win_1" })).status).toBe(
+      WebhookEventStatus.PROCESSED
+    );
+
+    // A DIFFERENT event ID against the same paid order is rejected with 409 and cannot overwrite paymentEventId!
+    const diffBody = JSON.stringify({
+      id: "evt_other_payer",
+      type: "payment.succeeded",
+      data: { order_id: order._id.toString(), amount: 500 },
+    });
+    const diffRes = await request(app)
+      .post("/api/payments/webhook")
+      .set("Content-Type", "application/json")
+      .set("X-Signature", signRawBody(diffBody))
+      .send(diffBody);
+
+    expect(diffRes.status).toBe(409);
+    expect(diffRes.body.code).toBe("ORDER_ALREADY_PAID");
+    expect((await Order.findById(order._id)).paymentEventId).toBe("evt_crash_win_1");
+  });
 });

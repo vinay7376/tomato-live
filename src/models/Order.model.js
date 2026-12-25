@@ -197,6 +197,13 @@ const orderSchema = new Schema(
       default: PaymentStatus.PENDING,
       required: true,
     },
+    // Stores the winning webhook event ID atomically alongside paymentStatus=PAID
+    // so retries after a crash before PaymentWebhookEvent completion succeed idempotently.
+    paymentEventId: {
+      type: String,
+      trim: true,
+      default: null,
+    },
     idempotencyKey: {
       type: String,
       trim: true,
