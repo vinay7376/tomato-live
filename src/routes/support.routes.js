@@ -1,76 +1,42 @@
 /**
- * Support Routes for Tomato Live Backend
- * Handles support questions about order status and ETA.
- * Uses database-backed tools - never invents status or ETA values.
+ * AI Support Routes for Tomato Live Backend.
+ * Answers customer/admin questions about order location and delay reasons strictly
+ * from persisted database and tracking evidence (zero external LLM, zero hallucination).
  * @module routes/support.routes
  */
 
 import { Router } from "express";
-import { Order } from "../models/Order.model.js";
 import { authenticateJWT } from "../middleware/auth.middleware.js";
+import { answerSupportQuestion } from "../services/support.service.js";
+import { formatZodErrors, supportAskSchema } from "../utils/support.validation.js";
 
 const router = Router();
 
 /**
- * Validation schemas using Zod for runtime validation
- */
-const supportAskSchema = {
-  orderId: null,
-  question: null,
-};
-
-/**
  * POST /api/support/ask
- * Ask a support question about an order
- * Auth: customer
+ * Authenticated customer or admin asks about their own order's location or delay reason.
+ * Never trusts `customerId` from request body.
  */
-router.post("/ask", authenticateJWT, async (req, res) => {
+router.post("/ask", authenticateJWT, async (req, res, next) => {
   try {
-    const { orderId, question } = req.body;
-
-    let order;
-
-    if (orderId) {
-      order = await Order.findById(orderId);
-
-      if (!order) {
-        return res.status(404).json({ message: "Order not found" });
-      }
+    const parsed = supportAskSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        message: "Validation failed",
+        code: "VALIDATION_ERROR",
+        errors: formatZodErrors(parsed.error),
+      });
     }
 
-    // Build response based on actual database data
-    const response = {
-      question,
-      orderId: order?.orderNumber || orderId || "unknown",
-      status: order?.status || "unknown",
-      eta: order
-        ? {
-            PLACED: "Pending restaurant acceptance",
-            ACCEPTED: "Preparing order",
-            READY: "Order ready for pickup",
-            PICKED_UP: "Rider en route to customer",
-            DELIVERED: "Order delivered",
-          }[order.status]
-        : null,
-      delayReason: order
-        ? {
-            PLACED: "Order placed, awaiting restaurant acceptance",
-            ACCEPTED: "Order accepted, preparing food",
-            READY: "Food ready, waiting for rider pickup",
-            PICKED_UP: "Rider has picked up order, en route to customer",
-            DELIVERED: "Order delivered successfully",
-          }[order.status]
-        : null,
-      timestamp: new Date().toISOString(),
-    };
-
-    res.json({
-      message: "Support question processed",
-      question,
-      ...response,
+    const result = await answerSupportQuestion({
+      orderId: parsed.data.orderId,
+      question: parsed.data.question,
+      user: req.user,
     });
+
+    return res.status(200).json(result);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return next(error);
   }
 });
 
