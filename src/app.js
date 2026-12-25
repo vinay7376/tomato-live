@@ -53,7 +53,9 @@ app.use("/api/riders", authenticateJWT, riderRoutes);
 app.use("/api/support", authenticateJWT, supportRoutes);
 // Payment webhook authenticates via HMAC-SHA256 (X-Signature), not user JWT.
 app.use("/api/payments", paymentRoutes);
-app.use("/api/eval", authenticateJWT, evaluationRoutes);
+// Eval routes handle their own guards (`POST /actors` uses ENABLE_EVAL_ENDPOINT flag;
+// legacy `POST /` keeps authenticateJWT + admin check).
+app.use("/api/eval", evaluationRoutes);
 
 // 404 handler
 app.use(notFoundHandler);
