@@ -12,7 +12,7 @@ import { DispatchStatus, Order, OrderStatus, PaymentStatus } from "../models/Ord
 import { Rider } from "../models/Rider.model.js";
 import { User, UserRole } from "../models/User.model.js";
 import { authenticateJWT, isCustomer } from "../middleware/auth.middleware.js";
-import { triggerOrderDispatch } from "../services/dispatch.service.js";
+import { releaseRiderCapacity, triggerOrderDispatch } from "../services/dispatch.service.js";
 import { buildTrackingSnapshot, emitOrderStatusUpdate } from "../sockets/tracking.socket.js";
 import {
   calculateOrderTotal,
@@ -333,6 +333,14 @@ router.post("/:id/status", authenticateJWT, async (req, res, next) => {
     // Record outbox event and attempt async BullMQ enqueue without blocking assignment.
     if (nextStatus === OrderStatus.READY) {
       await triggerOrderDispatch(updatedOrder._id);
+    }
+
+    // Release rider capacity slot immediately after terminal delivery or cancellation.
+    if (
+      (nextStatus === OrderStatus.DELIVERED || nextStatus === OrderStatus.CANCELLED) &&
+      updatedOrder.rider
+    ) {
+      await releaseRiderCapacity(updatedOrder.rider, { orderId: updatedOrder._id });
     }
 
     // Broadcast status update strictly after successful database persistence.

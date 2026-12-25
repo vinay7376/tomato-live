@@ -500,30 +500,47 @@ export async function processOfferExpiryJob(
 }
 
 /**
- * Atomically compensates a previously incremented rider capacity reservation.
- * @param {string} riderId
+ * Atomically compensates or releases a rider's active order capacity slot.
+ * Never decrements `activeOrders` below 0, transitions BUSY -> AVAILABLE only
+ * when `activeOrders` reaches 0, and clears `currentOrderId` if it matches `orderId`.
+ * @param {string | object} riderId
+ * @param {object} [options]
+ * @param {string | object} [options.orderId]
  */
-async function releaseRiderCapacity(riderId) {
-  await Rider.findOneAndUpdate(
+export async function releaseRiderCapacity(riderId, { orderId } = {}) {
+  const pipeline = [
+    {
+      $set: {
+        activeOrders: { $subtract: ["$activeOrders", 1] },
+      },
+    },
+    {
+      $set: {
+        status: {
+          $cond: [
+            { $and: [{ $eq: ["$status", RiderStatus.BUSY] }, { $eq: ["$activeOrders", 0] }] },
+            RiderStatus.AVAILABLE,
+            "$status",
+          ],
+        },
+      },
+    },
+  ];
+
+  if (orderId) {
+    pipeline.push({
+      $set: {
+        currentOrderId: {
+          $cond: [{ $eq: ["$currentOrderId", orderId] }, null, "$currentOrderId"],
+        },
+      },
+    });
+  }
+
+  return Rider.findOneAndUpdate(
     { _id: riderId, activeOrders: { $gt: 0 } },
-    [
-      {
-        $set: {
-          activeOrders: { $subtract: ["$activeOrders", 1] },
-        },
-      },
-      {
-        $set: {
-          status: {
-            $cond: [
-              { $and: [{ $eq: ["$status", RiderStatus.BUSY] }, { $eq: ["$activeOrders", 0] }] },
-              RiderStatus.AVAILABLE,
-              "$status",
-            ],
-          },
-        },
-      },
-    ]
+    pipeline,
+    { returnDocument: "after", updatePipeline: true }
   );
 }
 
