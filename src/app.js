@@ -9,8 +9,11 @@
 import "dotenv/config";
 import express from "express";
 import http from "http";
+import mongoose from "mongoose";
 import { Server } from "socket.io";
 import cors from "cors";
+import { createCorsOriginHandler, parseTrustProxy } from "./config/env.config.js";
+import { getRedisClient } from "./config/redis.js";
 import orderRoutes from "./routes/order.routes.js";
 import riderRoutes from "./routes/rider.routes.js";
 import authRoutes from "./routes/auth.routes.js";
@@ -22,6 +25,18 @@ import { authenticateJWT } from "./middleware/auth.middleware.js";
 import { initTrackingSocket } from "./sockets/tracking.socket.js";
 
 const app = express();
+app.disable("x-powered-by");
+app.set("trust proxy", parseTrustProxy(process.env.TRUST_PROXY));
+
+// Lightweight production security headers (no extra dependency).
+app.use((_req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("X-XSS-Protection", "0");
+  res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+  next();
+});
 
 // Parse JSON bodies while preserving the exact raw bytes for HMAC webhook verification.
 app.use(
@@ -32,18 +47,62 @@ app.use(
   })
 );
 
-// CORS configuration
+// Unified CORS configuration shared by Express and Socket.IO.
+const corsOriginHandler = createCorsOriginHandler(process.env.CORS_ORIGIN);
 const corsOptions = {
-  origin: process.env.CORS_ORIGIN || "http://localhost:5173",
+  origin: corsOriginHandler,
   methods: ["GET", "POST", "PUT", "DELETE"],
   allowedHeaders: ["Content-Type", "Authorization", "Idempotency-Key", "X-Signature"],
   credentials: true,
 };
 app.use(cors(corsOptions));
 
-// Root health check
+// Root liveness probe (lightweight — does not query external dependencies).
 app.get("/health", (_req, res) => {
   res.json({ status: "ok", timestamp: new Date().toISOString() });
+});
+
+// Readiness probe — returns 200 only when MongoDB and Redis are connected and ready.
+// Uses a bounded 1500ms timeout around Redis ping so stalled sockets never hang probes.
+// Never exposes connection strings, credentials, or internal error messages.
+const READY_PING_TIMEOUT_MS = 1500;
+
+async function pingRedisWithTimeout(client, timeoutMs = READY_PING_TIMEOUT_MS) {
+  let timer;
+  try {
+    await Promise.race([
+      Promise.resolve().then(() => client.ping()),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("REDIS_PING_TIMEOUT")), timeoutMs);
+      }),
+    ]);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+app.get("/ready", async (_req, res) => {
+  const mongoUp = mongoose.connection.readyState === 1;
+  let redisUp = false;
+
+  const client = getRedisClient();
+  if (client && client.isOpen === true) {
+    redisUp =
+      typeof client.ping === "function" ? await pingRedisWithTimeout(client) : true;
+  }
+
+  const ready = mongoUp && redisUp;
+  return res.status(ready ? 200 : 503).json({
+    status: ready ? "ready" : "not_ready",
+    checks: {
+      mongodb: mongoUp ? "up" : "down",
+      redis: redisUp ? "up" : "down",
+    },
+    timestamp: new Date().toISOString(),
+  });
 });
 
 // API routes
@@ -65,11 +124,12 @@ app.use(errorHandler);
 
 const server = http.createServer(app);
 
-// Initialize authenticated Socket.IO server
+// Initialize authenticated Socket.IO server sharing the same CORS policy.
 const io = new Server(server, {
   cors: {
-    origin: corsOptions.origin,
+    origin: corsOriginHandler,
     methods: ["GET", "POST"],
+    credentials: true,
   },
 });
 initTrackingSocket(io);

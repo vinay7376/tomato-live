@@ -13,6 +13,7 @@ import {
   getBullMQConnectionOptions,
 } from "../config/dispatch.config.js";
 import { connectRedis, disconnectRedis } from "../config/redis.js";
+import { validateProductionEnv } from "../config/env.config.js";
 import { closeDispatchQueue } from "../queues/dispatch.queue.js";
 import {
   processDispatchJob,
@@ -22,8 +23,13 @@ import {
   reconcileRiderCapacity,
 } from "../services/dispatch.service.js";
 
-const MONGODB_URI = process.env.MONGODB_URI || "mongodb://127.0.0.1:27017/tomato-live";
-const REDIS_URL = process.env.REDIS_URL || "redis://127.0.0.1:6379";
+const isProduction = process.env.NODE_ENV === "production";
+const MONGODB_URI = isProduction
+  ? process.env.MONGODB_URI
+  : process.env.MONGODB_URI || "mongodb://127.0.0.1:27017/tomato-live";
+const REDIS_URL = isProduction
+  ? process.env.REDIS_URL
+  : process.env.REDIS_URL || "redis://127.0.0.1:6379";
 
 let workerInstance = null;
 let outboxTimer = null;
@@ -59,11 +65,18 @@ async function shutdown(signal) {
 }
 
 async function startWorker() {
+  validateProductionEnv({ role: "worker" });
+
   await mongoose.connect(MONGODB_URI);
   console.log("Worker MongoDB connected");
 
-  await connectRedis(REDIS_URL);
-  console.log("Worker Redis GEO client connected");
+  try {
+    await connectRedis(REDIS_URL);
+    console.log("Worker Redis GEO client connected");
+  } catch (err) {
+    await mongoose.disconnect().catch(() => {});
+    throw err;
+  }
 
   workerInstance = new Worker(DISPATCH_QUEUE_NAME, handleDispatchWorkerJob, {
     connection: getBullMQConnectionOptions(),

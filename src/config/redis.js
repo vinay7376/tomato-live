@@ -41,7 +41,22 @@ export async function connectRedis(url = process.env.REDIS_URL) {
     return redisClient;
   }
 
-  const client = createClient({ url });
+  let hasConnected = false;
+  const client = createClient({
+    url,
+    socket: {
+      reconnectStrategy: (retries) => {
+        // Fail fast on initial startup so API/worker can clean up MongoDB and exit.
+        if (!hasConnected && retries >= 3) {
+          return new Error("Redis initial connection failed after retries");
+        }
+        return Math.min((retries + 1) * 200, 5000);
+      },
+    },
+  });
+  client.on("ready", () => {
+    hasConnected = true;
+  });
   client.on("error", (err) => {
     console.error("Redis client error:", err.message);
   });

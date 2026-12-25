@@ -8,10 +8,14 @@
 import "dotenv/config";
 import mongoose from "mongoose";
 import { io, server } from "./app.js";
+import { validateProductionEnv } from "./config/env.config.js";
 import { connectRedis, disconnectRedis } from "./config/redis.js";
 
 const PORT = process.env.PORT || 3000;
-const MONGODB_URI = process.env.MONGODB_URI || "mongodb://127.0.0.1:27017/tomato-live";
+const isProduction = process.env.NODE_ENV === "production";
+const MONGODB_URI = isProduction
+  ? process.env.MONGODB_URI
+  : process.env.MONGODB_URI || "mongodb://127.0.0.1:27017/tomato-live";
 
 let shuttingDown = false;
 
@@ -33,6 +37,16 @@ process.on("SIGINT", () => shutdown("SIGINT"));
 
 async function startServer() {
   try {
+    const validation = validateProductionEnv({ role: "api" });
+    for (const warning of validation.warnings) {
+      console.warn("Production config warning:", warning);
+    }
+  } catch (err) {
+    console.error(err.message);
+    process.exit(1);
+  }
+
+  try {
     await mongoose.connect(MONGODB_URI);
     console.log("MongoDB connected");
   } catch (err) {
@@ -40,12 +54,16 @@ async function startServer() {
     process.exit(1);
   }
 
-  if (process.env.REDIS_URL) {
+  if (process.env.REDIS_URL || isProduction) {
     try {
       await connectRedis(process.env.REDIS_URL);
       console.log("Redis connected");
     } catch (err) {
       console.error("Redis connection error:", err.message);
+      if (isProduction) {
+        await mongoose.disconnect().catch(() => {});
+        process.exit(1);
+      }
     }
   }
 
