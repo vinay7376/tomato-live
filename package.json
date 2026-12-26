@@ -9,7 +9,8 @@
     "test": "vitest run",
     "dev": "node src/server.js",
     "start": "node src/server.js",
-    "worker": "node src/workers/dispatch.worker.js"
+    "worker": "node src/workers/dispatch.worker.js",
+    "start:all": "node src/start-all.js"
   },
   "keywords": [],
   "author": "",
