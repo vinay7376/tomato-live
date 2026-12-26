@@ -78,7 +78,7 @@ tomato-live/
 │   ├── utils/                  # Zod schemas, jwt.js, eta.js, webhookSignature.js
 │   ├── start-all.js            # Single-container supervisor (API + worker)
 │   └── workers/                # dispatch.worker.js
-└── tests/                      # 29 Vitest test files (164 tests)
+└── tests/                      # 30 Vitest test files (166 tests)
 ```
 
 ---
@@ -177,22 +177,38 @@ docker compose down
 npm test
 ```
 Latest verified run with live MongoDB and Redis 7 (`tomato-live-redis-test`):
-- **Test Files:** `29 passed (29)`
-- **Tests:** `164 passed (164)` (`0` failed, `0` skipped)
+- **Test Files:** `30 passed (30)`
+- **Tests:** `166 passed (166)` (`0` failed, `0` skipped)
+
+### Feature Status Matrix (Official Requirements)
+
+| ID | Requirement | Status | Primary Evidence |
+| --- | --- | :---: | --- |
+| **M1** | JWT Auth, 4 roles, Zod validation, consistent errors | **PASS** | `src/routes/auth.routes.js`, `src/middleware/auth.middleware.js`, 6 auth test files (`38/38`) |
+| **M2** | Legal state machine, cancellation, `Idempotency-Key` | **PASS** | `src/models/Order.model.js`, `src/routes/order.routes.js`, `tests/orders.api.test.js` (`15/15`) |
+| **M3** | Rider location, Redis GEO, 60s offline detection | **PASS** | `src/services/riderLocation.service.js`, `src/routes/rider.routes.js`, 4 rider test files |
+| **M4** | Async BullMQ dispatch, 30s expiry, retry, capacity | **PASS** | `src/services/dispatch.service.js`, `src/workers/dispatch.worker.js`, `tests/dispatch.bullmq.integration.test.js` |
+| **M5** | Socket.IO tracking, room auth, updating ETA | **PASS** | `src/sockets/tracking.socket.js`, `src/utils/eta.js`, `tests/tracking.socket.test.js` (`4/4`) |
+| **M6** | Signed HMAC-SHA256 webhook, replay idempotency | **PASS** | `src/utils/webhookSignature.js`, `src/services/paymentWebhook.service.js`, `tests/payment.webhook.test.js` (`9/9`) |
+| **M7** | Grounded AI support & delay classification | **PASS** | `src/services/support.service.js`, `src/routes/support.routes.js`, `tests/support.api.test.js` (`6/6`) |
+| **G1** | Dispatch race & crash-recovery integration tests | **PASS** | `tests/dispatch.service.test.js` (`7/7`), `tests/dispatch.reliability.test.js` (`7/7`), `tests/phase8.integration.test.js` (`4/4`) |
+| **G2** | 200-order / 100 moving-rider simulator | **PASS** | `scripts/load-test.js`, `tests/load-test-movement.test.js` (`2/2`) — verified with `300` orders & `100` moving riders |
+| **Bonus** | Batching, surge-aware assignment, rate limiting | **Not Implemented** | Deferred outside mandatory scope |
 
 ### Live Production Smoke Test (`https://tomato-live-3k5z.onrender.com`)
 - **`31 / 31` live checks passed** (Phase 9.8): `/health`, `/ready` (`mongodb: up`, `redis: up`), `/openapi.json` (`3.0.3`, `18` paths), `/docs/`, security headers, CORS `403`, `POST /api/eval/actors`, register/login/`/me`/401/admin block, order server-side total, `Idempotency-Key` replay, IDOR `403`, unpaid `ACCEPTED` `409`, HMAC webhook forged rejection / valid `payment.succeeded` / replay idempotency, Redis GEO location ping, Socket.IO room join + live events (`ACCEPTED → READY → rider:location → PICKED_UP → DELIVERED`), BullMQ offer creation & accept, `/api/orders/:id/track`, and `POST /api/support/ask`.
 
-### Reproducible Baseline Load Test (100 Riders / 300 Orders)
+### Reproducible G2 Simulator (100 Moving Riders / 300 Orders)
 Runs against isolated `tomato_live_load_test` MongoDB DB and Redis DB `/15` (never touches dev/prod data):
 ```bash
 node scripts/load-test.js
 ```
-Measured baseline run (`baseline-2026-12-25T13-41-18-401Z`, `158.6s`, separate API & worker OS processes):
-- `300 / 300` orders created, paid, dispatched, assigned, picked up, and delivered
-- `16,425` HTTP requests (`103.56 RPS`), `0` HTTP `5xx`, `0` network errors, `0` failed BullMQ jobs
-- `0` double assignments, `0` capacity violations, `0` active-order mismatches (all 100 riders returned to `activeOrders: 0`)
-- `363` offers (`300` accepted, `63` expired after intentional skips matching `63` attempted skips)
+Verified moving-rider run (`baseline-2026-12-26T15-53-05-212Z`, `158.28s`, separate API & worker OS processes):
+- `300 / 300` orders created, paid, dispatched, assigned, picked up, and delivered (`unassignedCount: 0`)
+- `100 / 100` moving riders (`600` movement updates + `100` initial pings; average step `154.3` metres, maximum step `207.71` metres per `25s` cycle)
+- `13,204` HTTP requests (`83.42 RPS`), `0` HTTP `5xx`, `0` network errors, `0` failed BullMQ jobs
+- `0` double assignments, `0` rider capacity violations, `0` active-order mismatches (all 100 riders returned to `activeOrders: 0`)
+- `362` offers (`300` accepted, `62` expired after intentional skips)
 
 ---
 
@@ -259,9 +275,17 @@ Deploy as **two always-on services** (API + worker) connected to:
 
 ---
 
-## AI Assistance Disclosure
+## AI Assistance Disclosure & Usage Log
 
-This repository was developed with AI pair-programming assistance (architecture planning, code implementation, test authoring, security/reliability audits, and documentation drafting). All features, concurrency guarantees, container builds, and test counts were executed and verified directly against real Node.js, MongoDB, Redis, BullMQ, Socket.IO, and Docker tooling.
+This repository was developed with AI pair-programming assistance (architecture planning, code drafting, test authoring, security/reliability audits, and documentation drafting). Every AI-assisted change was reviewed directly in Git diffs and verified against real Node.js, MongoDB, Redis, BullMQ, Socket.IO, and Docker tooling.
+
+| Phase | How AI Assisted | How Outputs Were Verified |
+| --- | --- | --- |
+| **Phases 1–3** | ES Module migration, Auth/JWT/RBAC, Order state machine & `Idempotency-Key` | Real MongoDB + Supertest suites (`auth.*`, `orders.api.test.js`) |
+| **Phases 4–5** | Redis GEO discovery, BullMQ worker, outbox & crash reconciliation | Live Redis 7 `GEOADD`/`GEOSEARCH` + BullMQ delayed-expiry tests |
+| **Phases 6–7** | Socket.IO tracking, HMAC raw-body webhook, `paymentEventId` fix, AI support & eval actors | Raw-body signature/replay tests, live WebSocket tests, ownership/IDOR tests |
+| **Phase 8 + G2** | Capacity release + Mongoose 9 `updatePipeline` fix, integration tests, moving-rider simulator | Real OS worker `SIGKILL` test + 300-order / 100-moving-rider simulator run |
+| **Phase 9** | Production hardening, OpenAPI `/docs`, Dockerfile/Compose, README & `ARCHITECTURE.md` | Docker build (`0` prod vulns), `30/30` Vitest (`166/166`), `31/31` live Render checks |
 
 ---
 
