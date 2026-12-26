@@ -153,7 +153,7 @@ export const openApiSpec = {
         nullable: true,
         properties: {
           distanceKm: { type: "number", example: 1.42 },
-          etaMinutes: { type: "number", example: 4 },
+          estimatedMinutes: { type: "number", example: 4 },
           averageSpeedKmh: { type: "number", example: 25 },
           basis: { type: "string", enum: ["straight-line-approximate"] },
           disclaimer: { type: "string" },

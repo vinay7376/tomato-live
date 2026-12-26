@@ -68,6 +68,11 @@ describe("Phase 9.3: OpenAPI 3.0.3 & Swagger UI", () => {
     expect(res.body.info.description).toContain("tracking:join");
     expect(res.body.info.description).toContain("order:status");
     expect(res.body.info.description).toContain("rider:location");
+
+    // ApproximateEta schema matches actual src/utils/eta.js field name
+    expect(res.body.components?.schemas?.ApproximateEta?.properties).toHaveProperty(
+      "estimatedMinutes"
+    );
   });
 
   it("preserves authentication on protected endpoints and ENABLE_EVAL_ENDPOINT gating on /api/eval/actors", async () => {
