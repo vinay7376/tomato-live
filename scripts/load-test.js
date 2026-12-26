@@ -49,6 +49,61 @@ const DRAIN_TIMEOUT_MS = 55_000;
 const JWT_SECRET = "tomato_live_load_test_jwt_secret_only";
 const WEBHOOK_SECRET = "whsec_tomato_live_load_test";
 const HUB = { lat: 12.9716, lng: 77.5946 };
+const PING_INTERVAL_SECONDS = 25;
+const MAX_SIM_RADIUS_DEG = 0.035; // ~3.9 km around hub (stays inside 5 km search radius)
+
+/**
+ * Advances a rider's coordinates deterministically along their heading at realistic
+ * urban speed (15–30 km/h), reflecting smoothly back toward `hub` if they approach
+ * `maxRadiusDeg` and clamping strictly to valid Earth bounds.
+ *
+ * @param {{ lat: number, lng: number, headingRad: number, speedKmh: number }} rider
+ * @param {number} [elapsedSeconds]
+ * @param {{ lat: number, lng: number }} [hub]
+ * @param {number} [maxRadiusDeg]
+ * @returns {{ lat: number, lng: number, headingRad: number, stepMeters: number }}
+ */
+export function advanceRiderPosition(
+  rider,
+  elapsedSeconds = PING_INTERVAL_SECONDS,
+  hub = HUB,
+  maxRadiusDeg = MAX_SIM_RADIUS_DEG
+) {
+  const prevLat = rider.lat;
+  const prevLng = rider.lng;
+  const distanceKm = (rider.speedKmh * elapsedSeconds) / 3600;
+  const dLat = (distanceKm / 111.32) * Math.sin(rider.headingRad);
+  const cosLat = Math.max(0.1, Math.cos((prevLat * Math.PI) / 180));
+  const dLng = (distanceKm / (111.32 * cosLat)) * Math.cos(rider.headingRad);
+
+  let nextLat = prevLat + dLat;
+  let nextLng = prevLng + dLng;
+  let nextHeading = rider.headingRad;
+
+  const offLat = nextLat - hub.lat;
+  const offLng = nextLng - hub.lng;
+  if (Math.hypot(offLat, offLng) > maxRadiusDeg) {
+    // Turn deterministically back toward hub with slight tangent so riders keep circulating.
+    nextHeading = Math.atan2(hub.lat - prevLat, hub.lng - prevLng) + 0.25;
+    const bounceLat = (distanceKm / 111.32) * Math.sin(nextHeading);
+    const bounceLng = (distanceKm / (111.32 * cosLat)) * Math.cos(nextHeading);
+    nextLat = prevLat + bounceLat;
+    nextLng = prevLng + bounceLng;
+  }
+
+  nextLat = Number(Math.max(-90, Math.min(90, nextLat)).toFixed(6));
+  nextLng = Number(Math.max(-180, Math.min(180, nextLng)).toFixed(6));
+
+  const actualDLatM = (nextLat - prevLat) * 111_320;
+  const actualDLngM = (nextLng - prevLng) * 111_320 * cosLat;
+  const stepMeters = Number(Math.hypot(actualDLatM, actualDLngM).toFixed(2));
+
+  rider.lat = nextLat;
+  rider.lng = nextLng;
+  rider.headingRad = nextHeading;
+
+  return { lat: nextLat, lng: nextLng, headingRad: nextHeading, stepMeters };
+}
 
 const CHILD_ENV = {
   ...process.env,
@@ -388,7 +443,16 @@ async function main() {
         activeOrders: 0,
       });
       createdRiderIds.push(rider._id);
-      riders.push({ id: rider._id.toString(), token: generateToken(user), lat, lng });
+      const headingRad = angle + (Math.PI / 2) + (rng() - 0.5) * 0.6;
+      const speedKmh = 15 + rng() * 15; // realistic 15–30 km/h urban delivery speed
+      riders.push({
+        id: rider._id.toString(),
+        token: generateToken(user),
+        lat: Number(lat.toFixed(6)),
+        lng: Number(lng.toFixed(6)),
+        headingRad,
+        speedKmh,
+      });
     }
 
     // Initial live location ping via real HTTP API so Redis GEO + lastSeen are seeded cleanly.
@@ -410,17 +474,29 @@ async function main() {
     const scheduledDeliveries = new Map(); // orderId -> { deliverAt, riderToken }
     const memTimer = setInterval(() => metrics.sampleMemory(), 2000);
 
-    // Background rider location refresher every 25s (keeps all 100 riders fresh < 60s threshold).
+    // Background rider location refresher every 25s (moves every rider deterministically & keeps lastSeen < 60s).
+    const movedRiderIds = new Set();
+    let totalMovementUpdates = 0;
+    let totalStepMeters = 0;
+    let maxStepMeters = 0;
+
     const pingTimer = setInterval(() => {
       if (workloadDone) return;
       runWithConcurrency(riders, 15, async (r) => {
+        const move = advanceRiderPosition(r, PING_INTERVAL_SECONDS, HUB);
+        if (move.stepMeters > 0) {
+          movedRiderIds.add(r.id);
+          totalMovementUpdates += 1;
+          totalStepMeters += move.stepMeters;
+          maxStepMeters = Math.max(maxStepMeters, move.stepMeters);
+        }
         await trackedFetch("POST /api/riders/:id/location", `/api/riders/${r.id}/location`, {
           method: "POST",
           token: r.token,
           body: { latitude: r.lat, longitude: r.lng },
         });
       }).catch(() => {});
-    }, 25_000);
+    }, PING_INTERVAL_SECONDS * 1000);
 
     // Background rider offer poller & delivery simulator (exercises real HTTP accept, expiry, and capacity recycling).
     const riderLoopPromise = (async () => {
@@ -743,6 +819,15 @@ async function main() {
         runnerPeakRssMb: Number(metrics.peakRssMb.toFixed(2)),
         runnerPeakHeapMb: Number(metrics.peakHeapMb.toFixed(2)),
       },
+      movement: {
+        movingRiders: movedRiderIds.size,
+        totalMovementUpdates,
+        avgStepMeters:
+          totalMovementUpdates > 0
+            ? Number((totalStepMeters / totalMovementUpdates).toFixed(2))
+            : 0,
+        maxStepMeters: Number(maxStepMeters.toFixed(2)),
+      },
     };
 
     console.log("=== BASELINE_LOAD_TEST_REPORT ===");
@@ -770,7 +855,9 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error("[load-test] FATAL:", err);
-  process.exit(1);
-});
+if (process.argv[1] && process.argv[1].endsWith("load-test.js")) {
+  main().catch((err) => {
+    console.error("[load-test] FATAL:", err);
+    process.exit(1);
+  });
+}
