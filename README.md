@@ -2,6 +2,14 @@
 
 Real-time food delivery backend built for **AccioJob India AI Open Round 2**. Supports role-based JWT auth, legal order state machine with idempotency, Redis GEO rider tracking, asynchronous BullMQ dispatch with 30-second offer expiry and crash recovery, authenticated Socket.IO tracking, HMAC-SHA256 signed payment webhooks, deterministic database-backed AI support, and OpenAPI 3.0.3 / Swagger documentation.
 
+### Live Deployment (Render + MongoDB Atlas + Upstash Redis TLS)
+- **Live API Base URL:** https://tomato-live-3k5z.onrender.com
+- **Swagger UI:** https://tomato-live-3k5z.onrender.com/docs/
+- **OpenAPI 3.0.3 Spec:** https://tomato-live-3k5z.onrender.com/openapi.json
+- **Liveness / Readiness:** [GET /health](https://tomato-live-3k5z.onrender.com/health) · [GET /ready](https://tomato-live-3k5z.onrender.com/ready)
+
+*(Note: opening the bare root `/` returns `404`; use `/docs/` for Swagger UI. On Render Free tier, the first request after idle sleep may take ~30–60s to wake up.)*
+
 ---
 
 ## Key Features Implemented
@@ -68,8 +76,9 @@ tomato-live/
 │   ├── services/               # dispatch, riderLocation, paymentWebhook, support, eval
 │   ├── sockets/                # tracking.socket.js
 │   ├── utils/                  # Zod schemas, jwt.js, eta.js, webhookSignature.js
+│   ├── start-all.js            # Single-container supervisor (API + worker)
 │   └── workers/                # dispatch.worker.js
-└── tests/                      # 28 Vitest test files (161 tests)
+└── tests/                      # 29 Vitest test files (164 tests)
 ```
 
 ---
@@ -100,6 +109,9 @@ npm run dev      # or: npm start
 
 # 5. Run separate BullMQ dispatch worker (Terminal 2)
 npm run worker
+
+# Or run BOTH API + worker via supervisor (single-container Render Free mode)
+npm run start:all
 ```
 
 ---
@@ -165,8 +177,11 @@ docker compose down
 npm test
 ```
 Latest verified run with live MongoDB and Redis 7 (`tomato-live-redis-test`):
-- **Test Files:** `28 passed (28)`
-- **Tests:** `161 passed (161)` (`0` failed, `0` skipped)
+- **Test Files:** `29 passed (29)`
+- **Tests:** `164 passed (164)` (`0` failed, `0` skipped)
+
+### Live Production Smoke Test (`https://tomato-live-3k5z.onrender.com`)
+- **`31 / 31` live checks passed** (Phase 9.8): `/health`, `/ready` (`mongodb: up`, `redis: up`), `/openapi.json` (`3.0.3`, `18` paths), `/docs/`, security headers, CORS `403`, `POST /api/eval/actors`, register/login/`/me`/401/admin block, order server-side total, `Idempotency-Key` replay, IDOR `403`, unpaid `ACCEPTED` `409`, HMAC webhook forged rejection / valid `payment.succeeded` / replay idempotency, Redis GEO location ping, Socket.IO room join + live events (`ACCEPTED → READY → rider:location → PICKED_UP → DELIVERED`), BullMQ offer creation & accept, `/api/orders/:id/track`, and `POST /api/support/ask`.
 
 ### Reproducible Baseline Load Test (100 Riders / 300 Orders)
 Runs against isolated `tomato_live_load_test` MongoDB DB and Redis DB `/15` (never touches dev/prod data):
@@ -231,8 +246,10 @@ Deploy as **two always-on services** (API + worker) connected to:
 
 ---
 
-## Known Limitations
+## Known Limitations & Free-Tier Constraints
 
+- **Render Free Web Service:** Idle spin-down pauses the container (API, WebSockets, and embedded BullMQ worker) until woken (~30–60s cold start). `npm run start:all` shares one container's 512 MB RAM/CPU and must stay at **1 replica** to avoid duplicate worker contention.
+- **Upstash Redis Free Tier:** Command/request quotas apply; `CONFIG GET maxmemory-policy` returns `{}` (not exposed), so verify eviction policy directly in the Upstash dashboard.
 - ETA uses straight-line Haversine distance (no live traffic or road routing).
 - AI support uses deterministic MongoDB-backed tools (no paid external LLM).
 - Rate limiting is not yet configured.
