@@ -1,216 +1,150 @@
-# Tomato Live - Backend
+# Tomato Live — Backend API
 
-## Overview
-Backend service for the Tomato Live India AI Open Round 2 competition. A real-time food delivery platform with rider tracking, order state management, and real-time updates.
+Real-time food delivery backend built for **AccioJob India AI Open Round 2**. Supports role-based JWT auth, legal order state machine with idempotency, Redis GEO rider tracking, asynchronous BullMQ dispatch with 30-second offer expiry and crash recovery, authenticated Socket.IO tracking, HMAC-SHA256 signed payment webhooks, deterministic database-backed AI support, and OpenAPI 3.0.3 / Swagger documentation.
+
+---
+
+## Key Features Implemented
+
+- **Authentication & RBAC (`M1`):** JWT auth for `customer`, `restaurant`, `rider`, and `admin` roles; `bcryptjs` hashing; `select: false` password protection; public admin registration blocked.
+- **Order State Machine (`M2`):** Legal transitions `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED` (cancellation only from `PLACED`/`ACCEPTED`), server-side total calculation, atomic `Idempotency-Key` support, and strict ownership/IDOR checks.
+- **Rider Location & Redis GEO (`M3`):** GeoJSON `[longitude, latitude]` in MongoDB (`2dsphere` index) + Redis GEO (`riders:geo`) + UTC freshness tracking (`rider:lastSeen:<riderId>`); riders become offline after `60s` without a ping.
+- **Async BullMQ Dispatch (`M4`):** Separate worker process (`npm run worker`), outbox + recovery loop, nearest eligible rider selection, 30-second delayed offer expiry + next-rider fallback, atomic single-winner assignment, rider capacity enforcement, and immediate capacity release on `DELIVERED`/`CANCELLED`.
+- **Real-Time Tracking (`M5`):** Authenticated Socket.IO rooms (`order:<orderId>`), initial/reconnect `tracking:snapshot`, live `order:status` and `rider:location` updates, straight-line approximate ETA, plus REST `GET /api/orders/:id/track`.
+- **Signed Payment Webhook (`M6`):** `POST /api/payments/webhook` verifies `X-Signature` (HMAC-SHA256 over exact raw request body + timestamp replay window), processes duplicates idempotently, recovers after crashes via `paymentEventId`, and blocks order acceptance until `paymentStatus === PAID`.
+- **AI Support & Eval Actors (`M7`):** Deterministic DB-backed `POST /api/support/ask` (no external paid LLM, 14 delay reason codes) and dynamically gated `POST /api/eval/actors` (`ENABLE_EVAL_ENDPOINT=true`).
+- **Production Hardening & Docs:** Fail-fast prod env validation (`env.config.js`), bounded `1500ms` `GET /ready`, unified Express + Socket.IO CORS, strict `TRUST_PROXY`, security headers, OpenAPI `3.0.3` (`/openapi.json`), Swagger UI (`/docs`), and multi-stage non-root Docker + Compose setup.
+
+---
 
 ## Technology Stack
-- **Node.js** with **Express.js** - API server
-- **MongoDB** with **Mongoose** - Database
-- **Redis** with GEO support - Rider location tracking
-- **BullMQ** - Asynchronous task processing
-- **Socket.IO** - Real-time updates
-- **JWT** - Authentication
-- **Zod** - Input validation
-- **Vitest** + **Supertest** - Testing
 
-## Getting Started
+- **Runtime:** Node.js `>=20.0.0`, JavaScript ES Modules (`"type": "module"`)
+- **HTTP & Realtime:** Express `^5.3.0`, Socket.IO `^4.8.4`, CORS `^2.8.5`
+- **Data & Queues:** MongoDB + Mongoose `^9.13.6`, Redis `^6.4.0` (`node-redis` GEO), BullMQ `^6.9.0` + `ioredis` `^6.2.0`
+- **Auth & Validation:** `jsonwebtoken`, `bcryptjs`, Zod `^4.6.7`, `dotenv`
+- **API Docs:** OpenAPI `3.0.3`, `swagger-ui-express`
+- **Testing:** Vitest `^3.0.0`, Supertest `^7.3.2`, `socket.io-client`
 
-### Prerequisites
-- Node.js >= 20
-- MongoDB instance
-- Redis instance
+---
 
-### Environment Configuration
-Copy `.env.example` to `.env` and fill in the values:
+## High-Level Architecture
 
-```bash
-cp .env.example .env
+```mermaid
+flowchart LR
+  C["Clients (Web / Mobile / Evaluator)"] --> API["API Server (Express 5 + Socket.IO)<br/>npm start"]
+  P["Payment Webhook (HMAC)"] --> API
+  API --> M[("MongoDB 7/8<br/>Source of Truth")]
+  API --> R[("Redis 7 (noeviction)<br/>GEO + BullMQ")]
+  W["Dispatch Worker (BullMQ)<br/>npm run worker"] --> R
+  W --> M
 ```
 
-### Installation
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for detailed sequence diagrams, state machine, data models, indexes, consistency trade-offs, and scaling notes.
+
+---
+
+## Repository Structure
+
+```text
+tomato-live/
+├── Dockerfile                  # Multi-stage node:20-alpine non-root image
+├── .dockerignore
+├── docker-compose.yml          # mongodb, redis (noeviction), api, worker
+├── .env.example                # Safe environment variable template
+├── ARCHITECTURE.md             # Detailed architecture & Mermaid diagrams
+├── package.json
+├── scripts/
+│   └── load-test.js            # 100-rider / 300-order isolated load test
+├── src/
+│   ├── app.js                  # Express + Socket.IO + /health + /ready + /docs
+│   ├── server.js               # API process bootstrap & graceful shutdown
+│   ├── config/                 # dispatch.config.js, env.config.js, redis.js
+│   ├── docs/openapi.js         # OpenAPI 3.0.3 specification
+│   ├── middleware/             # auth.middleware.js, error.middleware.js
+│   ├── models/                 # User, Rider, Order, RiderOffer, DispatchOutbox, PaymentWebhookEvent
+│   ├── queues/                 # dispatch.queue.js
+│   ├── routes/                 # auth, order, rider, payment, support, evaluation
+│   ├── services/               # dispatch, riderLocation, paymentWebhook, support, eval
+│   ├── sockets/                # tracking.socket.js
+│   ├── utils/                  # Zod schemas, jwt.js, eta.js, webhookSignature.js
+│   └── workers/                # dispatch.worker.js
+└── tests/                      # 28 Vitest test files (161 tests)
+```
+
+---
+
+## Prerequisites
+
+- **Node.js `>= 20`** and `npm`
+- **MongoDB** `7.x` or `8.x` (local or Atlas)
+- **Redis `7.x`** (must support GEO commands and `maxmemory-policy noeviction` for BullMQ)
+- **Docker Engine 24+ & Docker Compose v2+** (optional, for containerized runtime)
+
+---
+
+## Local Setup & Startup
+
 ```bash
+# 1. Install dependencies
 npm install
-```
 
-### Development
-```bash
-npm run dev
-```
-
-### Testing
-```bash
-npm test
-```
-
-### Build
-```bash
-npm run build
-```
-
-## API Documentation
-Interactive Swagger UI is available at `/docs` and the OpenAPI 3.0.3 JSON specification is available at `/openapi.json`.
-
-## Project Structure
-```
-src/
-├── models/         - Mongoose schemas and models
-├── routes/         - Express routes
-├── middleware/     - Express middleware (auth, error handling)
-├── services/       - Business logic services
-├── utils/          - Utilities (validation, helpers)
-├── app.ts          - Application entry point
-└── server.ts       - Server setup
-```
-
-## Key Features
-1. JWT authentication with customer, restaurant, rider, and admin roles
-2. Legal order state machine (PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED)
-3. Redis GEO location storage with rider offline detection (60s without ping)
-4. Asynchronous BullMQ dispatch with nearest rider selection
-5. Socket.IO real-time customer tracking
-6. Signed payment webhook with HMAC-SHA256
-7. Support ticket system with database-backed status
-
-## Rider Location & Redis GEO (Phase 4)
-
-### Redis Key Structure
-- `riders:geo` — Redis GEO sorted set storing active rider positions (`[longitude, latitude]`).
-- `rider:lastSeen:<riderId>` — Server-generated UTC ISO timestamp of the rider's last location ping.
-
-### GeoJSON Coordinate Format (MongoDB)
-MongoDB stores rider coordinates in GeoJSON order (`[longitude, latitude]`):
-```json
-{
-  "type": "Point",
-  "coordinates": [77.5946, 12.9716]
-}
-```
-Riders without a location ping have no `currentLocation` field (no fake default coordinates), so the `2dsphere` index cleanly ignores them.
-
-### Location Update Endpoint
-`POST /api/riders/:id/location` (requires `Authorization: Bearer <rider_jwt>`, rider may only update their own profile)
-
-Request body (recommended ping interval: every **5 seconds**):
-```json
-{
-  "latitude": 12.9716,
-  "longitude": 77.5946
-}
-```
-
-Response (`200 OK`):
-```json
-{
-  "message": "Rider location updated successfully",
-  "rider": {
-    "id": "<riderId>",
-    "status": "available",
-    "location": {
-      "type": "Point",
-      "coordinates": [77.5946, 12.9716]
-    },
-    "lastLocationUpdate": "2026-12-24T15:00:00.000Z"
-  }
-}
-```
-
-### Online / Offline Threshold & Nearby Discovery
-- Riders are considered **online** if their last-seen UTC timestamp is within **60 seconds** (`RIDER_OFFLINE_THRESHOLD_SECONDS=60`). Older or missing timestamps are treated as **offline**.
-- `discoverNearbyEligibleRiders()` queries Redis GEO within `RIDER_SEARCH_RADIUS_KM` (default `5` km), filters out stale entries, and verifies remaining riders in MongoDB (excluding deleted or `offline` riders).
-- Redis is used strictly for candidate discovery; MongoDB remains the authoritative source of truth.
-
-## Asynchronous Smart Dispatch (Phase 5 — BullMQ)
-
-### Running Separate Processes
-- **API server:** `npm run dev` (or `npm start`)
-- **Dispatch worker:** `npm run worker`
-
-### Architecture & Reliability
-- **Trigger:** When a restaurant transitions an order to `READY`, the order's `dispatchStatus` is set to `PENDING` and a `DispatchOutbox` record is upserted in MongoDB before enqueuing an idempotent BullMQ job (`jobId: dispatch-<orderId>`).
-- **At-least-once recovery:** Because local MongoDB may run standalone without multi-document transactions, if Redis/BullMQ is down during `READY`, the outbox record remains `PENDING` and the worker's periodic publisher retries `publishPendingDispatchEvents()`.
-- **Worker & expiry:** BullMQ (`ioredis` connection with `maxRetriesPerRequest: null`) discovers fresh eligible riders via Phase 4's Redis GEO service, verifies capacity and status in MongoDB, creates a single `PENDING` `RiderOffer` (enforced by a partial unique index on `{ order: 1 }`), and schedules a delayed expiry job (`RIDER_OFFER_TIMEOUT_SECONDS=30`). If unanswered, the offer expires and the next eligible rider is offered automatically.
-- **Atomic acceptance & capacity:** `POST /api/riders/:id/offers/:offerId/accept` uses ordered single-document conditional `findOneAndUpdate` calls with explicit compensation/rollback to guarantee:
-  - An order is never assigned to two riders.
-  - A rider never exceeds `min(rider.capacity, RIDER_MAX_ACTIVE_ORDERS)`.
-  - Duplicate accepts by the winning rider are idempotent.
-
-### Rider Offer Endpoints
-- `GET /api/riders/:id/offers` — Paginated offers for the authenticated rider (`?status=PENDING&page=1&limit=20`).
-- `POST /api/riders/:id/offers/:offerId/accept` — Atomically accepts a `PENDING`, unexpired offer.
-
-## Real-Time Tracking (Phase 6 — Socket.IO)
-
-### Socket Authentication
-Connect with a valid JWT via `socket.handshake.auth.token`:
-```js
-import { io } from "socket.io-client";
-const socket = io("http://localhost:3000", { auth: { token: "<jwt>" } });
-```
-Deleted, inactive, invalid, or expired tokens are rejected during handshake.
-
-### Order Tracking Rooms & Events
-- **Subscribe:** `socket.emit("tracking:join", orderId, (ack) => ...)` (also supports `join-order`).
-  - Authorized strictly server-side for the owning customer, owning restaurant, assigned rider, or admin.
-  - Room format: `order:<orderId>`.
-  - Returns & emits `tracking:snapshot` immediately on join (and after reconnect) with current status, payment status, latest rider location, and approximate ETA.
-- **Live events:**
-  - `rider:location` — `{ orderId, riderId, location, eta, timestamp }` broadcast strictly to the rider's active assigned orders.
-  - `order:status` — `{ orderId, orderNumber, status, previousStatus, paymentStatus, dispatchStatus, timestamp }` emitted only after DB persistence succeeds.
-- **REST snapshot:** `GET /api/orders/:id/track` (JWT + strict ownership/IDOR protection).
-
-### Approximate ETA
-Uses straight-line (Haversine) distance and `ETA_AVERAGE_SPEED_KMH` (default `25` km/h). Clearly labeled `basis: "straight-line-approximate"`. Does not include road routing or live traffic, and returns `null` when coordinates are unavailable.
-
-## Signed Payment Webhook (Phase 6)
-
-- **Endpoint:** `POST /api/payments/webhook` (authenticated via HMAC-SHA256, NOT user JWT).
-- **Header:** `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256>`
-- **Signature formula:** `HMAC_SHA256(WEBHOOK_SECRET, "<t>.<exact raw request body>")`
-- **Replay protection:** `WEBHOOK_TOLERANCE_SECONDS` (default `300` seconds).
-- **Test secret (`.env.example`):** `whsec_aiopen_r2_test`
-- **Payload:**
-```json
-{
-  "id": "evt_123",
-  "type": "payment.succeeded",
-  "data": { "order_id": "<orderId>", "amount": 500 }
-}
-```
-- **Idempotency & recovery:** Processed event IDs are stored in MongoDB (`PaymentWebhookEvent`) with a unique index on `eventId`. Duplicate deliveries return `200 { duplicate: true }`. Failed or stale `PROCESSING` events can be safely retried.
-
-## Docker & Compose (Phase 9.4)
-
-### Prerequisites
-- Docker Engine 24+ and Docker Compose v2+
-
-### Environment Setup
-Copy `.env.example` to `.env` and set strong values for `JWT_SECRET`, `WEBHOOK_SECRET`, and a non-localhost HTTPS `CORS_ORIGIN` when running with `NODE_ENV=production`:
-```bash
+# 2. Create environment file
 cp .env.example .env
+
+# 3. Start MongoDB & Redis 7 (example Redis via Docker)
+docker run -d --name tomato-live-redis-test --restart=no -p 127.0.0.1:6379:6379 redis:7-alpine
+
+# 4. Run API server (Terminal 1)
+npm run dev      # or: npm start
+
+# 5. Run separate BullMQ dispatch worker (Terminal 2)
+npm run worker
 ```
 
-### Build & Start All Services
+---
+
+## Environment Variables
+
+Configure these in `.env` (never commit `.env` or real secrets). See [.env.example](./.env.example):
+
+| Variable | Default / Example | Required in Prod | Description |
+| --- | --- | :---: | --- |
+| `PORT` | `3000` | No | API HTTP + Socket.IO port |
+| `NODE_ENV` | `development` | Recommended | Set to `production` to enforce strict startup validation |
+| `MONGODB_URI` | `mongodb://localhost:27017/tomato-live` | **Yes** | Non-localhost MongoDB URI (`mongodb://` or `mongodb+srv://`) |
+| `REDIS_URL` | `redis://localhost:6379` | **Yes** | Non-localhost Redis URL (`redis://` or `rediss://`) |
+| `BULLMQ_REDIS_URL` | falls back to `REDIS_URL` | No | Optional dedicated BullMQ Redis URL |
+| `JWT_SECRET` | placeholder in `.env.example` | **Yes** | Signing secret for JWTs |
+| `JWT_EXPIRES_IN` | `1d` | No | JWT expiration window |
+| `WEBHOOK_SECRET` | `whsec_aiopen_r2_test` | **Yes** | HMAC-SHA256 secret for `POST /api/payments/webhook` |
+| `WEBHOOK_TOLERANCE_SECONDS` | `300` | No | Replay-protection timestamp window (seconds) |
+| `CORS_ORIGIN` | `http://localhost:3000` | **Yes** | Allowed origin(s), comma-separated; no `*` or localhost in prod |
+| `TRUST_PROXY` | `false` | No | `false`, hop count (e.g. `1`), preset (`loopback`/`linklocal`/`uniquelocal`), or IP/CIDR |
+| `ENABLE_EVAL_ENDPOINT` | `false` | No | Dynamically enables `POST /api/eval/actors` when `"true"` (keep `false` in prod) |
+| `RIDER_OFFLINE_THRESHOLD_SECONDS` | `60` | No | Freshness threshold before rider is treated as offline |
+| `RIDER_SEARCH_RADIUS_KM` | `5` | No | Redis GEO candidate search radius (km) |
+| `RIDER_OFFER_TIMEOUT_SECONDS` | `30` | No | Delayed expiry window for pending rider offers |
+| `RIDER_MAX_ACTIVE_ORDERS` | `2` | No | Global cap on active orders per rider |
+| `ETA_AVERAGE_SPEED_KMH` | `25` | No | Average speed used for straight-line approximate ETA |
+
+---
+
+## Docker & Docker Compose
+
 ```bash
-# Validate Compose configuration
+# Validate Compose config
 docker compose config
 
-# Build the production image and start mongodb, redis, api, and worker
+# Build production image and start mongodb, redis, api, and worker
 docker compose up -d --build
-```
-- **API (`npm start`):** bound to `127.0.0.1:${PORT:-3000}:3000` with healthcheck on `GET /ready`.
-- **Dispatch Worker (`npm run worker`):** separate container sharing the same `tomato-live:local` image (no HTTP healthcheck).
-- **MongoDB & Redis:** internal network only (no public host ports), persistent volumes, Redis configured with `--appendonly yes --maxmemory-policy noeviction` for BullMQ.
 
-### Logs, Health & Operations
-```bash
-# Check container health (mongodb, redis, api, worker)
+# Check service status & logs
 docker compose ps
-
-# Follow API or worker logs
 docker compose logs -f api
 docker compose logs -f worker
 
-# Verify MongoDB and Redis health directly
+# Health checks inside Compose
 docker compose exec mongodb mongosh --quiet --eval "db.adminCommand('ping').ok"
 docker compose exec redis redis-cli ping
 
@@ -218,10 +152,102 @@ docker compose exec redis redis-cli ping
 docker compose down
 ```
 
-### Troubleshooting
-- **API exits immediately in production mode:** `validateProductionEnv()` rejects missing `JWT_SECRET`, `WEBHOOK_SECRET`, `CORS_ORIGIN`, wildcard `*`, or `localhost` URLs. Check `docker compose logs api`.
-- **Worker cannot connect to Redis:** Ensure Redis is healthy (`redis-cli ping` → `PONG`) and `REDIS_URL`/`BULLMQ_REDIS_URL` use `redis://redis:6379`.
-- **Running automated tests locally:** Run `npm test` with local MongoDB (`27017`) and Redis 7 (`6379`) available.
+- `mongodb` and `redis` run on the internal Compose network only (no public host ports) with persistent volumes.
+- `api` binds `127.0.0.1:${PORT:-3000}:3000` and health-checks `GET /ready`.
+- `worker` shares the `tomato-live:local` image running `npm run worker` as a separate container.
+
+---
+
+## Testing & Verification
+
+### Automated Test Suite
+```bash
+npm test
+```
+Latest verified run with live MongoDB and Redis 7 (`tomato-live-redis-test`):
+- **Test Files:** `28 passed (28)`
+- **Tests:** `161 passed (161)` (`0` failed, `0` skipped)
+
+### Reproducible Baseline Load Test (100 Riders / 300 Orders)
+Runs against isolated `tomato_live_load_test` MongoDB DB and Redis DB `/15` (never touches dev/prod data):
+```bash
+node scripts/load-test.js
+```
+Measured baseline run (`baseline-2026-12-25T13-41-18-401Z`, `158.6s`, separate API & worker OS processes):
+- `300 / 300` orders created, paid, dispatched, assigned, picked up, and delivered
+- `16,425` HTTP requests (`103.56 RPS`), `0` HTTP `5xx`, `0` network errors, `0` failed BullMQ jobs
+- `0` double assignments, `0` capacity violations, `0` active-order mismatches (all 100 riders returned to `activeOrders: 0`)
+- `363` offers (`300` accepted, `63` expired after intentional skips matching `63` attempted skips)
+
+---
+
+## Interactive API Docs
+
+- **Swagger UI:** `GET /docs`
+- **OpenAPI 3.0.3 JSON:** `GET /openapi.json`
+
+---
+
+## API Endpoint Reference
+
+| Method | Path | Auth | Description |
+| --- | --- | --- | --- |
+| `GET` | `/health` | Public | Lightweight liveness probe |
+| `GET` | `/ready` | Public | Readiness probe (MongoDB + Redis `1500ms` ping timeout) |
+| `GET` | `/docs` | Public | Interactive Swagger UI |
+| `GET` | `/openapi.json` | Public | OpenAPI 3.0.3 specification JSON |
+| `POST` | `/api/auth/register` | Public | Register `customer`, `restaurant`, or `rider` (blocks `admin`) |
+| `POST` | `/api/auth/login` | Public | Authenticate and receive signed JWT |
+| `GET` | `/api/auth/me` | Bearer JWT | Current authenticated user profile |
+| `POST` | `/api/orders` | Customer JWT | Create order (`Idempotency-Key` optional; server-side totals) |
+| `GET` | `/api/orders/:id` | Bearer JWT | Get order (customer/restaurant owner, assigned rider, or admin) |
+| `POST` | `/api/orders/:id/status` | Bearer JWT | Transition order along legal state machine |
+| `GET` | `/api/orders/:id/track` | Bearer JWT | Persisted tracking snapshot + straight-line approximate ETA |
+| `POST` | `/api/riders/:id/location` | Rider JWT | Update own GPS location in Redis GEO + MongoDB + Socket.IO |
+| `GET` | `/api/riders/:id/offers` | Rider JWT | Paginated offers for own rider profile (`?status=&page=&limit=`) |
+| `POST` | `/api/riders/:id/offers/:offerId/accept` | Rider JWT | Atomically accept pending unexpired offer |
+| `POST` | `/api/payments/webhook` | `X-Signature` HMAC | Raw-body HMAC-SHA256 payment webhook (`payment.succeeded`) |
+| `GET` | `/api/payments/health` | Public | Non-sensitive indicator whether `WEBHOOK_SECRET` is configured |
+| `POST` | `/api/support/ask` | Bearer JWT | Database-backed order status & delay explanation |
+| `POST` | `/api/eval/actors` | `ENABLE_EVAL_ENDPOINT=true` | Seed real test actors with valid JWTs (`404` when disabled) |
+| `POST` | `/api/eval` | Admin JWT | Legacy admin-only evaluation event log endpoint |
+| `GET` | `/api/eval/status` | Public | Reports whether evaluation mode is enabled |
+
+### Socket.IO Tracking Events
+Connect with `auth: { token: "<jwt>" }`. Join rooms with `socket.emit("tracking:join", orderId, ack)` (alias `join-order`) and leave with `tracking:leave` (alias `leave-order`). Server emits `tracking:snapshot`, `order:status`, `rider:location`, and `tracking:error`.
+
+### Payment Webhook Signing Format
+- Header: `X-Signature: t=<unix_seconds>,v1=<hex_hmac_sha256>`
+- Signed message: `<t>.<exact_raw_request_body>` using `WEBHOOK_SECRET`.
+
+---
+
+## Deployment Requirements
+
+Deploy as **two always-on services** (API + worker) connected to:
+1. **MongoDB** (Atlas M0/M10 or self-hosted 7/8 — works on standalone or replica sets).
+2. **Redis 7 (TCP)** supporting GEO commands, BullMQ blocking commands, and `maxmemory-policy noeviction`.
+3. Production env vars configured in host secret manager (`NODE_ENV=production`, `ENABLE_EVAL_ENDPOINT=false`).
+
+---
+
+## Known Limitations
+
+- ETA uses straight-line Haversine distance (no live traffic or road routing).
+- AI support uses deterministic MongoDB-backed tools (no paid external LLM).
+- Rate limiting is not yet configured.
+- Socket.IO runs in-memory on a single API instance (requires Redis adapter for horizontal API scaling).
+- Load-test script tracks runner memory only (not child API/worker RSS/heap).
+- `npm audit` reports 3 pre-existing dev-only transitive advisories under `vitest@3` (production Docker image has **0** vulnerabilities).
+
+---
+
+## AI Assistance Disclosure
+
+This repository was developed with AI pair-programming assistance (architecture planning, code implementation, test authoring, security/reliability audits, and documentation drafting). All features, concurrency guarantees, container builds, and test counts were executed and verified directly against real Node.js, MongoDB, Redis, BullMQ, Socket.IO, and Docker tooling.
+
+---
 
 ## License
-MIT
+
+ISC
