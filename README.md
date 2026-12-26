@@ -48,7 +48,7 @@ npm run build
 ```
 
 ## API Documentation
-Documentation available at `/docs` endpoint when running in development mode.
+Interactive Swagger UI is available at `/docs` and the OpenAPI 3.0.3 JSON specification is available at `/openapi.json`.
 
 ## Project Structure
 ```

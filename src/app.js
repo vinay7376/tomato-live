@@ -12,8 +12,10 @@ import http from "http";
 import mongoose from "mongoose";
 import { Server } from "socket.io";
 import cors from "cors";
+import swaggerUi from "swagger-ui-express";
 import { createCorsOriginHandler, parseTrustProxy } from "./config/env.config.js";
 import { getRedisClient } from "./config/redis.js";
+import { openApiSpec } from "./docs/openapi.js";
 import orderRoutes from "./routes/order.routes.js";
 import riderRoutes from "./routes/rider.routes.js";
 import authRoutes from "./routes/auth.routes.js";
@@ -104,6 +106,22 @@ app.get("/ready", async (_req, res) => {
     timestamp: new Date().toISOString(),
   });
 });
+
+// OpenAPI 3.0.3 JSON specification & interactive Swagger UI
+app.get("/openapi.json", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  return res.status(200).json(openApiSpec);
+});
+app.use(
+  "/docs",
+  swaggerUi.serve,
+  swaggerUi.setup(openApiSpec, {
+    customSiteTitle: "Tomato Live API Docs",
+    swaggerOptions: {
+      persistAuthorization: true,
+    },
+  })
+);
 
 // API routes
 app.use("/api/auth", authRoutes);
