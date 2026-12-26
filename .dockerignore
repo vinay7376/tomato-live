@@ -1,0 +1,38 @@
+# Dependencies
+node_modules
+npm-debug.log*
+
+# Git metadata
+.git
+.gitignore
+
+# Secrets and local environment files
+.env
+.env.*
+*.pem
+*.key
+credentials*
+
+# Tests, load tests, and coverage
+tests
+scripts
+coverage
+.nyc_output
+test-results
+
+# Logs and temporary files
+logs
+*.log
+tmp
+temp
+*.tmp
+
+# Documentation and IDE/OS artifacts
+README.md
+ARCHITECTURE.md
+.vscode
+.idea
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

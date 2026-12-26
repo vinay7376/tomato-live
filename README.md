@@ -178,5 +178,50 @@ Uses straight-line (Haversine) distance and `ETA_AVERAGE_SPEED_KMH` (default `25
 ```
 - **Idempotency & recovery:** Processed event IDs are stored in MongoDB (`PaymentWebhookEvent`) with a unique index on `eventId`. Duplicate deliveries return `200 { duplicate: true }`. Failed or stale `PROCESSING` events can be safely retried.
 
+## Docker & Compose (Phase 9.4)
+
+### Prerequisites
+- Docker Engine 24+ and Docker Compose v2+
+
+### Environment Setup
+Copy `.env.example` to `.env` and set strong values for `JWT_SECRET`, `WEBHOOK_SECRET`, and a non-localhost HTTPS `CORS_ORIGIN` when running with `NODE_ENV=production`:
+```bash
+cp .env.example .env
+```
+
+### Build & Start All Services
+```bash
+# Validate Compose configuration
+docker compose config
+
+# Build the production image and start mongodb, redis, api, and worker
+docker compose up -d --build
+```
+- **API (`npm start`):** bound to `127.0.0.1:${PORT:-3000}:3000` with healthcheck on `GET /ready`.
+- **Dispatch Worker (`npm run worker`):** separate container sharing the same `tomato-live:local` image (no HTTP healthcheck).
+- **MongoDB & Redis:** internal network only (no public host ports), persistent volumes, Redis configured with `--appendonly yes --maxmemory-policy noeviction` for BullMQ.
+
+### Logs, Health & Operations
+```bash
+# Check container health (mongodb, redis, api, worker)
+docker compose ps
+
+# Follow API or worker logs
+docker compose logs -f api
+docker compose logs -f worker
+
+# Verify MongoDB and Redis health directly
+docker compose exec mongodb mongosh --quiet --eval "db.adminCommand('ping').ok"
+docker compose exec redis redis-cli ping
+
+# Stop services (preserves volumes)
+docker compose down
+```
+
+### Troubleshooting
+- **API exits immediately in production mode:** `validateProductionEnv()` rejects missing `JWT_SECRET`, `WEBHOOK_SECRET`, `CORS_ORIGIN`, wildcard `*`, or `localhost` URLs. Check `docker compose logs api`.
+- **Worker cannot connect to Redis:** Ensure Redis is healthy (`redis-cli ping` → `PONG`) and `REDIS_URL`/`BULLMQ_REDIS_URL` use `redis://redis:6379`.
+- **Running automated tests locally:** Run `npm test` with local MongoDB (`27017`) and Redis 7 (`6379`) available.
+
 ## License
 MIT

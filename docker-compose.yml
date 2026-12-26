@@ -1,0 +1,100 @@
+# Production-oriented Docker Compose stack for Tomato Live
+# Runs 4 separate services: mongodb, redis (noeviction for BullMQ), api, and dispatch worker.
+# Database ports are NOT exposed publicly on the host.
+
+services:
+  mongodb:
+    image: mongo:7
+    restart: unless-stopped
+    volumes:
+      - mongodb_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  api:
+    image: tomato-live:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["npm", "start"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${PORT:-3000}:3000"
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: "3000"
+      MONGODB_URI: ${DOCKER_MONGODB_URI:-mongodb://mongodb:27017/tomato-live}
+      REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379}
+      BULLMQ_REDIS_URL: ${DOCKER_BULLMQ_REDIS_URL:-redis://redis:6379}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in your environment or .env}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-1d}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:?Set WEBHOOK_SECRET in your environment or .env}
+      WEBHOOK_TOLERANCE_SECONDS: ${WEBHOOK_TOLERANCE_SECONDS:-300}
+      CORS_ORIGIN: ${CORS_ORIGIN:?Set CORS_ORIGIN to an explicit non-localhost https origin in production}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      ENABLE_EVAL_ENDPOINT: ${ENABLE_EVAL_ENDPOINT:-false}
+      RIDER_OFFLINE_THRESHOLD_SECONDS: ${RIDER_OFFLINE_THRESHOLD_SECONDS:-60}
+      RIDER_SEARCH_RADIUS_KM: ${RIDER_SEARCH_RADIUS_KM:-5}
+      RIDER_OFFER_TIMEOUT_SECONDS: ${RIDER_OFFER_TIMEOUT_SECONDS:-30}
+      RIDER_MAX_ACTIVE_ORDERS: ${RIDER_MAX_ACTIVE_ORDERS:-2}
+      ETA_AVERAGE_SPEED_KMH: ${ETA_AVERAGE_SPEED_KMH:-25}
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  worker:
+    image: tomato-live:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["npm", "run", "worker"]
+    restart: unless-stopped
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      MONGODB_URI: ${DOCKER_MONGODB_URI:-mongodb://mongodb:27017/tomato-live}
+      REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379}
+      BULLMQ_REDIS_URL: ${DOCKER_BULLMQ_REDIS_URL:-redis://redis:6379}
+      RIDER_OFFLINE_THRESHOLD_SECONDS: ${RIDER_OFFLINE_THRESHOLD_SECONDS:-60}
+      RIDER_SEARCH_RADIUS_KM: ${RIDER_SEARCH_RADIUS_KM:-5}
+      RIDER_OFFER_TIMEOUT_SECONDS: ${RIDER_OFFER_TIMEOUT_SECONDS:-30}
+      RIDER_MAX_ACTIVE_ORDERS: ${RIDER_MAX_ACTIVE_ORDERS:-2}
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  mongodb_data:
+  redis_data:
