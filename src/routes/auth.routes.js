@@ -10,6 +10,7 @@ import { User } from "../models/User.model.js";
 import { formatZodErrors, loginSchema, registerSchema } from "../utils/auth.validation.js";
 import { generateToken } from "../utils/jwt.js";
 import { authenticateJWT } from "../middleware/auth.middleware.js";
+import { authRateLimiter } from "../middleware/rateLimit.middleware.js";
 
 const router = Router();
 const BCRYPT_SALT_ROUNDS = 10;
@@ -37,7 +38,7 @@ function toSafeUser(user) {
  * Registers a new customer, restaurant, or rider account.
  * Public admin registration is explicitly disallowed.
  */
-router.post("/register", async (req, res, next) => {
+router.post("/register", authRateLimiter, async (req, res, next) => {
   try {
     const parsed = registerSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -88,7 +89,7 @@ router.post("/register", async (req, res, next) => {
  * POST /api/auth/login
  * Authenticates an existing user by email and password and returns a signed JWT.
  */
-router.post("/login", async (req, res, next) => {
+router.post("/login", authRateLimiter, async (req, res, next) => {
   try {
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {

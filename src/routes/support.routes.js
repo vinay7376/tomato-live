@@ -7,6 +7,7 @@
 
 import { Router } from "express";
 import { authenticateJWT } from "../middleware/auth.middleware.js";
+import { supportRateLimiter } from "../middleware/rateLimit.middleware.js";
 import { answerSupportQuestion } from "../services/support.service.js";
 import { formatZodErrors, supportAskSchema } from "../utils/support.validation.js";
 
@@ -17,7 +18,7 @@ const router = Router();
  * Authenticated customer or admin asks about their own order's location or delay reason.
  * Never trusts `customerId` from request body.
  */
-router.post("/ask", authenticateJWT, async (req, res, next) => {
+router.post("/ask", authenticateJWT, supportRateLimiter, async (req, res, next) => {
   try {
     const parsed = supportAskSchema.safeParse(req.body);
     if (!parsed.success) {

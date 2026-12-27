@@ -78,7 +78,7 @@ tomato-live/
 │   ├── utils/                  # Zod schemas, jwt.js, eta.js, webhookSignature.js
 │   ├── start-all.js            # Single-container supervisor (API + worker)
 │   └── workers/                # dispatch.worker.js
-└── tests/                      # 30 Vitest test files (166 tests)
+└── tests/                      # 31 Vitest test files (171 tests)
 ```
 
 ---
@@ -177,8 +177,8 @@ docker compose down
 npm test
 ```
 Latest verified run with live MongoDB and Redis 7 (`tomato-live-redis-test`):
-- **Test Files:** `30 passed (30)`
-- **Tests:** `166 passed (166)` (`0` failed, `0` skipped)
+- **Test Files:** `31 passed (31)`
+- **Tests:** `171 passed (171)` (`0` failed, `0` skipped)
 
 ### Feature Status Matrix (Official Requirements)
 
@@ -193,7 +193,8 @@ Latest verified run with live MongoDB and Redis 7 (`tomato-live-redis-test`):
 | **M7** | Grounded AI support & delay classification | **PASS** | `src/services/support.service.js`, `src/routes/support.routes.js`, `tests/support.api.test.js` (`6/6`) |
 | **G1** | Dispatch race & crash-recovery integration tests | **PASS** | `tests/dispatch.service.test.js` (`7/7`), `tests/dispatch.reliability.test.js` (`7/7`), `tests/phase8.integration.test.js` (`4/4`) |
 | **G2** | 200-order / 100 moving-rider simulator | **PASS** | `scripts/load-test.js`, `tests/load-test-movement.test.js` (`2/2`) — verified with `300` orders & `100` moving riders |
-| **Bonus** | Batching, surge-aware assignment, rate limiting | **Not Implemented** | Deferred outside mandatory scope |
+| **Bonus C** | Production-safe API rate limiting (`429` + `Retry-After`) | **PASS** | `src/middleware/rateLimit.middleware.js`, `tests/rateLimit.middleware.test.js` (webhooks & eval excluded) |
+| **Bonus A/B** | Order batching, surge-aware assignment | **Not Implemented** | Deferred outside mandatory scope |
 
 ### Live Production Smoke Test (`https://tomato-live-3k5z.onrender.com`)
 - **`31 / 31` live checks passed** (Phase 9.8): `/health`, `/ready` (`mongodb: up`, `redis: up`), `/openapi.json` (`3.0.3`, `18` paths), `/docs/`, security headers, CORS `403`, `POST /api/eval/actors`, register/login/`/me`/401/admin block, order server-side total, `Idempotency-Key` replay, IDOR `403`, unpaid `ACCEPTED` `409`, HMAC webhook forged rejection / valid `payment.succeeded` / replay idempotency, Redis GEO location ping, Socket.IO room join + live events (`ACCEPTED → READY → rider:location → PICKED_UP → DELIVERED`), BullMQ offer creation & accept, `/api/orders/:id/track`, and `POST /api/support/ask`.
@@ -268,7 +269,7 @@ Deploy as **two always-on services** (API + worker) connected to:
 - **Upstash Redis Free Tier:** Command/request quotas apply; `CONFIG GET maxmemory-policy` returns `{}` (not exposed), so verify eviction policy directly in the Upstash dashboard.
 - ETA uses straight-line Haversine distance (no live traffic or road routing).
 - AI support uses deterministic MongoDB-backed tools (no paid external LLM).
-- Rate limiting is not yet configured.
+- Rate limiting is enabled on `/api/auth/register`, `/api/auth/login` (`15/min/IP`), `/api/riders/:id/location` (`120/min/rider`), and `/api/support/ask` (`30/min/user`); `/api/payments/webhook` and `/api/eval/actors` are intentionally excluded.
 - Socket.IO runs in-memory on a single API instance (requires Redis adapter for horizontal API scaling).
 - Load-test script tracks runner memory only (not child API/worker RSS/heap).
 - `npm audit` reports 3 pre-existing dev-only transitive advisories under `vitest@3` (production Docker image has **0** vulnerabilities).
@@ -285,7 +286,7 @@ This repository was developed with AI pair-programming assistance (architecture 
 | **Phases 4–5** | Redis GEO discovery, BullMQ worker, outbox & crash reconciliation | Live Redis 7 `GEOADD`/`GEOSEARCH` + BullMQ delayed-expiry tests |
 | **Phases 6–7** | Socket.IO tracking, HMAC raw-body webhook, `paymentEventId` fix, AI support & eval actors | Raw-body signature/replay tests, live WebSocket tests, ownership/IDOR tests |
 | **Phase 8 + G2** | Capacity release + Mongoose 9 `updatePipeline` fix, integration tests, moving-rider simulator | Real OS worker `SIGKILL` test + 300-order / 100-moving-rider simulator run |
-| **Phase 9** | Production hardening, OpenAPI `/docs`, Dockerfile/Compose, README & `ARCHITECTURE.md` | Docker build (`0` prod vulns), `30/30` Vitest (`166/166`), `31/31` live Render checks |
+| **Phase 9** | Production hardening, OpenAPI `/docs`, Dockerfile/Compose, README & `ARCHITECTURE.md` | Docker build (`0` prod vulns), `31/31` Vitest (`171/171`), `31/31` live Render checks |
 
 ---
 

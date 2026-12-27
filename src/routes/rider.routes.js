@@ -11,6 +11,7 @@ import { Order } from "../models/Order.model.js";
 import { Rider, RiderStatus } from "../models/Rider.model.js";
 import { RiderOffer, OFFER_STATUSES } from "../models/RiderOffer.model.js";
 import { authenticateJWT, isRider } from "../middleware/auth.middleware.js";
+import { locationRateLimiter } from "../middleware/rateLimit.middleware.js";
 import { ACTIVE_ASSIGNED_ORDER_STATUSES, acceptRiderOffer } from "../services/dispatch.service.js";
 import {
   removeRiderLocationGeo,
@@ -32,7 +33,7 @@ const router = Router();
  *    succeeded, perform a best-effort Redis cleanup and return 500 so callers never
  *    receive a false success.
  */
-router.post("/:id/location", authenticateJWT, isRider, async (req, res, next) => {
+router.post("/:id/location", authenticateJWT, isRider, locationRateLimiter, async (req, res, next) => {
   try {
     const { id } = req.params;
     if (!mongoose.isValidObjectId(id)) {
