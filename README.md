@@ -20,7 +20,10 @@ Real-time food delivery backend built for **AccioJob India AI Open Round 2**. Su
 - **Async BullMQ Dispatch (`M4`):** Separate worker process (`npm run worker`), outbox + recovery loop, nearest eligible rider selection, 30-second delayed offer expiry + next-rider fallback, atomic single-winner assignment, rider capacity enforcement, and immediate capacity release on `DELIVERED`/`CANCELLED`.
 - **Real-Time Tracking (`M5`):** Authenticated Socket.IO rooms (`order:<orderId>`), initial/reconnect `tracking:snapshot`, live `order:status` and `rider:location` updates, straight-line approximate ETA, plus REST `GET /api/orders/:id/track`.
 - **Signed Payment Webhook (`M6`):** `POST /api/payments/webhook` verifies `X-Signature` (HMAC-SHA256 over exact raw request body + timestamp replay window), processes duplicates idempotently, recovers after crashes via `paymentEventId`, and blocks order acceptance until `paymentStatus === PAID`.
-- **AI Support & Eval Actors (`M7`):** Deterministic DB-backed `POST /api/support/ask` (no external paid LLM, 14 delay reason codes) and dynamically gated `POST /api/eval/actors` (`ENABLE_EVAL_ENDPOINT=true`).
+- **AI Support & Eval Actors (`M7`):** Deterministic DB-backed `POST /api/support/ask` (no external LLM integration, 14 delay reason codes) and dynamically gated `POST /api/eval/actors` (`ENABLE_EVAL_ENDPOINT=true`).
+- **Bonus A — Two-Order Batching:** Coordinated same-restaurant batch offers via a durable `DispatchBatch` saga (`CREATING → PENDING → ACCEPTING → ACCEPTED / ROLLING_BACK → FAILED / EXPIRED`), atomic single-reservation acceptance, idempotent capacity rollback, crash-safe redispatch (`redispatchCompleted`), bounded cursor partner search (`batchSize = 25`, `maxScanned = 200`), and automatic single-order fallback.
+- **Bonus B — Surge-Aware Assignment:** Deterministic demand-to-supply scoring using actual unassigned `PAID` + `READY` demand vs. fresh online eligible supply; preserves exact nearest-rider order when `NEUTRAL`, balances load/freshness/capacity when `ELEVATED`/`HIGH`, uses stable tie-breakers, and never alters customer pricing.
+- **Bonus C — Rate Limiting:** Fixed-window limits with `429` + `Retry-After` on auth, rider location, and support endpoints (webhooks and eval endpoints intentionally excluded).
 - **Production Hardening & Docs:** Fail-fast prod env validation (`env.config.js`), bounded `1500ms` `GET /ready`, unified Express + Socket.IO CORS, strict `TRUST_PROXY`, security headers, OpenAPI `3.0.3` (`/openapi.json`), Swagger UI (`/docs`), and multi-stage non-root Docker + Compose setup.
 
 ---
@@ -70,7 +73,7 @@ tomato-live/
 │   ├── config/                 # dispatch.config.js, env.config.js, redis.js
 │   ├── docs/openapi.js         # OpenAPI 3.0.3 specification
 │   ├── middleware/             # auth.middleware.js, error.middleware.js
-│   ├── models/                 # User, Rider, Order, RiderOffer, DispatchOutbox, PaymentWebhookEvent
+│   ├── models/                 # User, Rider, Order, RiderOffer, DispatchBatch, DispatchOutbox, PaymentWebhookEvent
 │   ├── queues/                 # dispatch.queue.js
 │   ├── routes/                 # auth, order, rider, payment, support, evaluation
 │   ├── services/               # dispatch, riderLocation, paymentWebhook, support, eval
@@ -78,7 +81,7 @@ tomato-live/
 │   ├── utils/                  # Zod schemas, jwt.js, eta.js, webhookSignature.js
 │   ├── start-all.js            # Single-container supervisor (API + worker)
 │   └── workers/                # dispatch.worker.js
-└── tests/                      # 32 Vitest test files (196 tests)
+└── tests/                      # 32 Vitest test files (198 tests)
 ```
 
 ---
@@ -133,7 +136,7 @@ Configure these in `.env` (never commit `.env` or real secrets). See [.env.examp
 | `WEBHOOK_TOLERANCE_SECONDS` | `300` | No | Replay-protection timestamp window (seconds) |
 | `CORS_ORIGIN` | `http://localhost:3000` | **Yes** | Allowed origin(s), comma-separated; no `*` or localhost in prod |
 | `TRUST_PROXY` | `false` | No | `false`, hop count (e.g. `1`), preset (`loopback`/`linklocal`/`uniquelocal`), or IP/CIDR |
-| `ENABLE_EVAL_ENDPOINT` | `false` | No | Dynamically enables `POST /api/eval/actors` when `"true"` (keep `false` in prod) |
+| `ENABLE_EVAL_ENDPOINT` | `false` | No | Dynamically enables `POST /api/eval/actors` when `"true"` (default `false`; enabled on the live AccioJob evaluation deployment) |
 | `RIDER_OFFLINE_THRESHOLD_SECONDS` | `60` | No | Freshness threshold before rider is treated as offline |
 | `RIDER_SEARCH_RADIUS_KM` | `5` | No | Redis GEO candidate search radius (km) |
 | `RIDER_OFFER_TIMEOUT_SECONDS` | `30` | No | Delayed expiry window for pending rider offers |
@@ -183,7 +186,7 @@ npm test
 ```
 Latest verified run with live MongoDB and Redis 7 (`tomato-live-redis-test`):
 - **Test Files:** `32 passed (32)`
-- **Tests:** `196 passed (196)` (`0` failed, `0` skipped)
+- **Tests:** `198 passed (198)` (`0` failed, `0` skipped)
 
 ### Feature Status Matrix (Official Requirements)
 
@@ -266,7 +269,7 @@ Connect with `auth: { token: "<jwt>" }`. Join rooms with `socket.emit("tracking:
 Deploy as **two always-on services** (API + worker) connected to:
 1. **MongoDB** (Atlas M0/M10 or self-hosted 7/8 — works on standalone or replica sets).
 2. **Redis 7 (TCP)** supporting GEO commands, BullMQ blocking commands, and `maxmemory-policy noeviction`.
-3. Production env vars configured in host secret manager (`NODE_ENV=production`, `ENABLE_EVAL_ENDPOINT=false`).
+3. Production env vars configured in host secret manager (`NODE_ENV=production`; keep `ENABLE_EVAL_ENDPOINT=false` after evaluation ends — currently enabled on the live AccioJob evaluation deployment).
 
 ---
 
@@ -275,7 +278,9 @@ Deploy as **two always-on services** (API + worker) connected to:
 - **Render Free Web Service:** Idle spin-down pauses the container (API, WebSockets, and embedded BullMQ worker) until woken (~30–60s cold start). `npm run start:all` shares one container's 512 MB RAM/CPU and must stay at **1 replica** to avoid duplicate worker contention.
 - **Upstash Redis Free Tier:** Command/request quotas apply; `CONFIG GET maxmemory-policy` returns `{}` (not exposed), so verify eviction policy directly in the Upstash dashboard.
 - ETA uses straight-line Haversine distance (no live traffic or road routing).
-- AI support uses deterministic MongoDB-backed tools (no paid external LLM).
+- **Bonus A:** Partner search is intentionally bounded at `maxScanned = 200` candidates (8 cursor pages of 25) to avoid unbounded scans; compatible partners beyond position 200 fall back to single-order dispatch.
+- **Bonus B:** `computeLocalSurgeMetrics` currently filters unassigned `PAID` + `READY` orders in memory rather than via a MongoDB `$geoWithin` query (fine for competition scale).
+- AI support (`M7`) uses deterministic MongoDB-backed tools (no external LLM integration).
 - Rate limiting is enabled on `/api/auth/register`, `/api/auth/login` (`15/min/IP`), `/api/riders/:id/location` (`120/min/rider`), and `/api/support/ask` (`30/min/user`); `/api/payments/webhook` and `/api/eval/actors` are intentionally excluded.
 - Socket.IO runs in-memory on a single API instance (requires Redis adapter for horizontal API scaling).
 - Load-test script tracks runner memory only (not child API/worker RSS/heap).
@@ -293,7 +298,8 @@ This repository was developed with AI pair-programming assistance (architecture 
 | **Phases 4–5** | Redis GEO discovery, BullMQ worker, outbox & crash reconciliation | Live Redis 7 `GEOADD`/`GEOSEARCH` + BullMQ delayed-expiry tests |
 | **Phases 6–7** | Socket.IO tracking, HMAC raw-body webhook, `paymentEventId` fix, AI support & eval actors | Raw-body signature/replay tests, live WebSocket tests, ownership/IDOR tests |
 | **Phase 8 + G2** | Capacity release + Mongoose 9 `updatePipeline` fix, integration tests, moving-rider simulator | Real OS worker `SIGKILL` test + 300-order / 100-moving-rider simulator run |
-| **Phase 9** | Production hardening, OpenAPI `/docs`, Dockerfile/Compose, README & `ARCHITECTURE.md` | Docker build (`0` prod vulns), `32/32` Vitest (`196/196`), `31/31` live Render checks |
+| **Phase 9** | Production hardening, OpenAPI `/docs`, Dockerfile/Compose, README & `ARCHITECTURE.md` | Docker build (`0` prod vulns), historical Phase 9.8 live smoke test (`31/31` checks) |
+| **Bonus A/B/C** | Two-order batching saga, surge-aware ranking, rate limiting, crash recovery | `32/32` Vitest (`198/198`), `dispatch.batch.surge.test.js` (`24/24`), `rateLimit.middleware.test.js` (`5/5`) |
 
 ---
 

@@ -64,6 +64,7 @@ export const openApiSpec = {
     schemas: {
       ErrorResponse: {
         type: "object",
+        description: "Standard error envelope returned across all 4xx/5xx responses (`code` varies per error).",
         properties: {
           message: { type: "string", example: "Validation failed" },
           code: { type: "string", example: "VALIDATION_ERROR" },
@@ -486,10 +487,42 @@ export const openApiSpec = {
               },
             },
           },
-          400: { description: "Validation failed or invalid Idempotency-Key", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
-          401: { description: "Unauthorized", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
-          403: { description: "Customer role required", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
-          404: { description: "Restaurant not found or inactive", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
+          400: {
+            description: "Validation failed or invalid Idempotency-Key",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/ErrorResponse" },
+                example: { message: "Validation failed", code: "VALIDATION_ERROR" },
+              },
+            },
+          },
+          401: {
+            description: "Missing, invalid, or expired JWT",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/ErrorResponse" },
+                example: { message: "Authentication token is required", code: "UNAUTHORIZED" },
+              },
+            },
+          },
+          403: {
+            description: "Customer role required (or denied by CORS policy)",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/ErrorResponse" },
+                example: { message: "Customer access required", code: "FORBIDDEN" },
+              },
+            },
+          },
+          404: {
+            description: "Restaurant not found or inactive",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/ErrorResponse" },
+                example: { message: "Restaurant not found", code: "RESTAURANT_NOT_FOUND" },
+              },
+            },
+          },
         },
       },
     },

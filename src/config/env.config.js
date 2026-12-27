@@ -11,6 +11,32 @@ const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]", "0.0.0
 const EXPRESS_TRUST_PROXY_PRESETS = new Set(["loopback", "linklocal", "uniquelocal"]);
 const DEV_DEFAULT_ORIGINS = Object.freeze(["http://localhost:5173", "http://localhost:3000"]);
 
+/**
+ * Canonical self-origin(s) used by the deployed API / Swagger UI.
+ * Prevents same-origin Swagger `POST` requests from failing CORS when
+ * `CORS_ORIGIN` only lists external frontend origins.
+ */
+export const CANONICAL_PRODUCTION_ORIGINS = Object.freeze([
+  "https://tomato-live-3k5z.onrender.com",
+]);
+
+/**
+ * Returns normalized canonical production origins (including Render's `RENDER_EXTERNAL_URL`
+ * if present and valid non-localhost HTTP(S)).
+ * @param {Record<string, string | undefined>} [env]
+ * @returns {string[]}
+ */
+export function getCanonicalProductionOrigins(env = process.env) {
+  const origins = new Set(CANONICAL_PRODUCTION_ORIGINS);
+  if (typeof env.RENDER_EXTERNAL_URL === "string" && env.RENDER_EXTERNAL_URL.trim()) {
+    const normalized = normalizeHttpOrigin(env.RENDER_EXTERNAL_URL);
+    if (normalized.ok && !normalized.isLocalhost) {
+      origins.add(normalized.origin);
+    }
+  }
+  return [...origins];
+}
+
 function isLoopbackHost(rawHost) {
   if (!rawHost) return false;
   const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
@@ -371,13 +397,20 @@ export function validateProductionEnv({ role = "api", env = process.env } = {}) 
  * @param {string | undefined} rawOrigin
  * @param {object} [options]
  * @param {boolean} [options.isProduction]
+ * @param {string[]} [options.extraOrigins]
  * @returns {(origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => void}
  */
 export function createCorsOriginHandler(
   rawOrigin = process.env.CORS_ORIGIN,
-  { isProduction = process.env.NODE_ENV === "production" } = {}
+  { isProduction = process.env.NODE_ENV === "production", extraOrigins = [] } = {}
 ) {
   const allowedOrigins = new Set(parseCorsOrigins(rawOrigin, { isProduction }));
+  for (const extra of extraOrigins) {
+    const normalized = normalizeHttpOrigin(extra);
+    if (normalized.ok && !(isProduction && normalized.isLocalhost)) {
+      allowedOrigins.add(normalized.origin);
+    }
+  }
 
   return (origin, callback) => {
     // Allow non-browser requests with no Origin header (webhooks, curl, Supertest).

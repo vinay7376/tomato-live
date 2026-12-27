@@ -16,7 +16,9 @@ import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { app } from "../src/app.js";
 import {
+  CANONICAL_PRODUCTION_ORIGINS,
   createCorsOriginHandler,
+  getCanonicalProductionOrigins,
   normalizeHttpOrigin,
   parseCorsOrigins,
   parseTrustProxy,
@@ -66,6 +68,61 @@ describe("Phase 9.2 + 9.2.1: Production Hardening", () => {
       await mongoose.connection.dropDatabase().catch(() => {});
       await mongoose.disconnect().catch(() => {});
     }
+  });
+
+  it("accepts canonical production Swagger origin & configured origins while rejecting untrusted origins", () => {
+    const canonical = getCanonicalProductionOrigins({
+      RENDER_EXTERNAL_URL: "https://custom-service.onrender.com",
+    });
+    expect(canonical).toContain(CANONICAL_PRODUCTION_ORIGINS[0]);
+    expect(canonical).toContain("https://custom-service.onrender.com");
+
+    const handler = createCorsOriginHandler("https://frontend.tomato-live.example", {
+      isProduction: true,
+      extraOrigins: canonical,
+    });
+
+    const check = (origin) =>
+      new Promise((resolve) => {
+        handler(origin, (err, allow) => resolve({ err, allow }));
+      });
+
+    return Promise.all([
+      check("https://tomato-live-3k5z.onrender.com"),
+      check("https://custom-service.onrender.com"),
+      check("https://frontend.tomato-live.example"),
+      check("https://evil.example.com"),
+      check("https://other-app.onrender.com"),
+      check(undefined),
+    ]).then(([selfRes, renderRes, feRes, evilRes, otherRes, noOriginRes]) => {
+      expect(selfRes.err).toBeNull();
+      expect(selfRes.allow).toBe(true);
+      expect(renderRes.err).toBeNull();
+      expect(renderRes.allow).toBe(true);
+      expect(feRes.err).toBeNull();
+      expect(feRes.allow).toBe(true);
+      expect(evilRes.err).toMatchObject({ statusCode: 403, code: "CORS_ORIGIN_DENIED" });
+      expect(otherRes.err).toMatchObject({ statusCode: 403, code: "CORS_ORIGIN_DENIED" });
+      expect(noOriginRes.err).toBeNull();
+      expect(noOriginRes.allow).toBe(true);
+    });
+  });
+
+  it("supports OPTIONS preflight for trusted origins while keeping auth enforced on POST /api/orders", async () => {
+    const preflight = await request(app)
+      .options("/api/orders")
+      .set("Origin", "http://localhost:3000")
+      .set("Access-Control-Request-Method", "POST")
+      .set("Access-Control-Request-Headers", "Content-Type,Authorization");
+    expect([200, 204]).toContain(preflight.status);
+    expect(preflight.headers["access-control-allow-origin"]).toBe("http://localhost:3000");
+
+    // Auth remains strictly enforced after CORS.
+    const unauth = await request(app)
+      .post("/api/orders")
+      .set("Origin", "http://localhost:3000")
+      .send({ restaurantId: new mongoose.Types.ObjectId().toString(), items: [] });
+    expect(unauth.status).toBe(401);
   });
 
   it("skips strict validation outside production", () => {

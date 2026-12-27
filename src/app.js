@@ -13,7 +13,11 @@ import mongoose from "mongoose";
 import { Server } from "socket.io";
 import cors from "cors";
 import swaggerUi from "swagger-ui-express";
-import { createCorsOriginHandler, parseTrustProxy } from "./config/env.config.js";
+import {
+  createCorsOriginHandler,
+  getCanonicalProductionOrigins,
+  parseTrustProxy,
+} from "./config/env.config.js";
 import { getRedisClient } from "./config/redis.js";
 import { openApiSpec } from "./docs/openapi.js";
 import orderRoutes from "./routes/order.routes.js";
@@ -50,7 +54,12 @@ app.use(
 );
 
 // Unified CORS configuration shared by Express and Socket.IO.
-const corsOriginHandler = createCorsOriginHandler(process.env.CORS_ORIGIN);
+// In production, also allow the service's own canonical origin (Swagger UI same-origin POSTs).
+const extraCorsOrigins =
+  process.env.NODE_ENV === "production" ? getCanonicalProductionOrigins() : [];
+const corsOriginHandler = createCorsOriginHandler(process.env.CORS_ORIGIN, {
+  extraOrigins: extraCorsOrigins,
+});
 const corsOptions = {
   origin: corsOriginHandler,
   methods: ["GET", "POST", "PUT", "DELETE"],
