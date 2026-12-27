@@ -10,6 +10,7 @@ import { describe, expect, it } from "vitest";
 import { app } from "../src/app.js";
 
 const REQUIRED_PATHS = [
+  "/",
   "/health",
   "/ready",
   "/api/auth/register",
@@ -31,6 +32,21 @@ const REQUIRED_PATHS = [
 ];
 
 describe("Phase 9.3: OpenAPI 3.0.3 & Swagger UI", () => {
+  it("returns service discovery JSON at GET / without exposing internal details", async () => {
+    const res = await request(app).get("/");
+    expect(res.status).toBe(200);
+    expect(res.headers["content-type"]).toContain("application/json");
+    expect(res.body).toEqual({
+      name: "Tomato Live API",
+      status: "running",
+      description: "Food delivery order dispatch and live tracking backend",
+      documentation: "/docs/",
+      health: "/health",
+      readiness: "/ready",
+      openapi: "/openapi.json",
+    });
+  });
+
   it("serves interactive Swagger UI at GET /docs", async () => {
     const res = await request(app).get("/docs/");
     expect(res.status).toBe(200);

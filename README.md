@@ -8,7 +8,7 @@ Real-time food delivery backend built for **AccioJob India AI Open Round 2**. Su
 - **OpenAPI 3.0.3 Spec:** https://tomato-live-3k5z.onrender.com/openapi.json
 - **Liveness / Readiness:** [GET /health](https://tomato-live-3k5z.onrender.com/health) · [GET /ready](https://tomato-live-3k5z.onrender.com/ready)
 
-*(Note: opening the bare root `/` returns `404`; use `/docs/` for Swagger UI. On Render Free tier, the first request after idle sleep may take ~30–60s to wake up.)*
+*(Note: `GET /` returns service discovery JSON with links to `/docs/`, `/health`, `/ready`, and `/openapi.json`. On Render Free tier, the first request after idle sleep may take ~30–60s to wake up.)*
 
 ---
 
@@ -224,6 +224,7 @@ Verified moving-rider run (`baseline-2026-12-26T15-53-05-212Z`, `158.28s`, separ
 
 | Method | Path | Auth | Description |
 | --- | --- | --- | --- |
+| `GET` | `/` | Public | Service metadata and discovery links |
 | `GET` | `/health` | Public | Lightweight liveness probe |
 | `GET` | `/ready` | Public | Readiness probe (MongoDB + Redis `1500ms` ping timeout) |
 | `GET` | `/docs` | Public | Interactive Swagger UI |

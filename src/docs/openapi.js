@@ -201,6 +201,37 @@ export const openApiSpec = {
     },
   },
   paths: {
+    "/": {
+      get: {
+        tags: ["System"],
+        summary: "API root service info",
+        description: "Returns basic service metadata and discovery links without exposing internal configuration.",
+        responses: {
+          200: {
+            description: "Service info",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    name: { type: "string", example: "Tomato Live API" },
+                    status: { type: "string", example: "running" },
+                    description: {
+                      type: "string",
+                      example: "Food delivery order dispatch and live tracking backend",
+                    },
+                    documentation: { type: "string", example: "/docs/" },
+                    health: { type: "string", example: "/health" },
+                    readiness: { type: "string", example: "/ready" },
+                    openapi: { type: "string", example: "/openapi.json" },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
     "/health": {
       get: {
         tags: ["System"],

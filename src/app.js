@@ -59,6 +59,19 @@ const corsOptions = {
 };
 app.use(cors(corsOptions));
 
+// Root service discovery endpoint
+app.get("/", (_req, res) => {
+  res.status(200).json({
+    name: "Tomato Live API",
+    status: "running",
+    description: "Food delivery order dispatch and live tracking backend",
+    documentation: "/docs/",
+    health: "/health",
+    readiness: "/ready",
+    openapi: "/openapi.json",
+  });
+});
+
 // Root liveness probe (lightweight — does not query external dependencies).
 app.get("/health", (_req, res) => {
   res.json({ status: "ok", timestamp: new Date().toISOString() });
