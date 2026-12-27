@@ -78,7 +78,7 @@ tomato-live/
 │   ├── utils/                  # Zod schemas, jwt.js, eta.js, webhookSignature.js
 │   ├── start-all.js            # Single-container supervisor (API + worker)
 │   └── workers/                # dispatch.worker.js
-└── tests/                      # 32 Vitest test files (192 tests)
+└── tests/                      # 32 Vitest test files (196 tests)
 ```
 
 ---
@@ -183,7 +183,7 @@ npm test
 ```
 Latest verified run with live MongoDB and Redis 7 (`tomato-live-redis-test`):
 - **Test Files:** `32 passed (32)`
-- **Tests:** `192 passed (192)` (`0` failed, `0` skipped)
+- **Tests:** `196 passed (196)` (`0` failed, `0` skipped)
 
 ### Feature Status Matrix (Official Requirements)
 
@@ -199,7 +199,7 @@ Latest verified run with live MongoDB and Redis 7 (`tomato-live-redis-test`):
 | **G1** | Dispatch race & crash-recovery integration tests | **PASS** | `tests/dispatch.service.test.js` (`7/7`), `tests/dispatch.reliability.test.js` (`7/7`), `tests/phase8.integration.test.js` (`4/4`) |
 | **G2** | 200-order / 100 moving-rider simulator | **PASS** | `scripts/load-test.js`, `tests/load-test-movement.test.js` (`2/2`) — verified with `300` orders & `100` moving riders |
 | **Bonus C** | Production-safe API rate limiting (`429` + `Retry-After`) | **PASS** | `src/middleware/rateLimit.middleware.js`, `tests/rateLimit.middleware.test.js` (webhooks & eval excluded) |
-| **Bonus A** | Two-order batching on one route | **PASS** | `src/services/dispatch.service.js`, `src/models/DispatchBatch.model.js`, `src/models/RiderOffer.model.js`, `tests/dispatch.batch.surge.test.js` (`15` batch tests; durable saga, straight-line approx route, crash recovery) |
+| **Bonus A** | Two-order batching on one route | **PASS** | `src/services/dispatch.service.js`, `src/models/DispatchBatch.model.js`, `src/models/RiderOffer.model.js`, `tests/dispatch.batch.surge.test.js` (`19` batch tests; durable saga, bounded cursor partner search, straight-line approx route, crash recovery) |
 | **Bonus B** | Surge-aware deterministic rider assignment | **PASS** | `src/services/dispatch.service.js`, `tests/dispatch.batch.surge.test.js` (`5` surge tests; zero randomness, stable tie-breaks, no price mutation) |
 
 ### Live Production Smoke Test (`https://tomato-live-3k5z.onrender.com`)
@@ -293,7 +293,7 @@ This repository was developed with AI pair-programming assistance (architecture 
 | **Phases 4–5** | Redis GEO discovery, BullMQ worker, outbox & crash reconciliation | Live Redis 7 `GEOADD`/`GEOSEARCH` + BullMQ delayed-expiry tests |
 | **Phases 6–7** | Socket.IO tracking, HMAC raw-body webhook, `paymentEventId` fix, AI support & eval actors | Raw-body signature/replay tests, live WebSocket tests, ownership/IDOR tests |
 | **Phase 8 + G2** | Capacity release + Mongoose 9 `updatePipeline` fix, integration tests, moving-rider simulator | Real OS worker `SIGKILL` test + 300-order / 100-moving-rider simulator run |
-| **Phase 9** | Production hardening, OpenAPI `/docs`, Dockerfile/Compose, README & `ARCHITECTURE.md` | Docker build (`0` prod vulns), `32/32` Vitest (`192/192`), `31/31` live Render checks |
+| **Phase 9** | Production hardening, OpenAPI `/docs`, Dockerfile/Compose, README & `ARCHITECTURE.md` | Docker build (`0` prod vulns), `32/32` Vitest (`196/196`), `31/31` live Render checks |
 
 ---
 

@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { BatchStatus, DispatchBatch } from "../src/models/DispatchBatch.model.js";
+import { DispatchOutbox, OutboxStatus } from "../src/models/DispatchOutbox.model.js";
 import { DispatchStatus, Order, OrderStatus, PaymentStatus } from "../src/models/Order.model.js";
 import { Rider, RiderStatus } from "../src/models/Rider.model.js";
 import { OfferStatus, RiderOffer } from "../src/models/RiderOffer.model.js";
@@ -62,7 +63,13 @@ describe("Bonus A & B: Two-Order Batching and Surge-Aware Dispatch (real MongoDB
 
   beforeAll(async () => {
     await mongoose.connect(TEST_MONGODB_URI);
-    await Promise.all([Order.init(), Rider.init(), RiderOffer.init(), DispatchBatch.init()]);
+    await Promise.all([
+      Order.init(),
+      Rider.init(),
+      RiderOffer.init(),
+      DispatchBatch.init(),
+      DispatchOutbox.init(),
+    ]);
   });
 
   beforeEach(async () => {
@@ -71,6 +78,7 @@ describe("Bonus A & B: Two-Order Batching and Surge-Aware Dispatch (real MongoDB
       Rider.deleteMany({}),
       RiderOffer.deleteMany({}),
       DispatchBatch.deleteMany({}),
+      DispatchOutbox.deleteMany({}),
     ]);
   });
 
@@ -807,6 +815,209 @@ describe("Bonus A & B: Two-Order Batching and Surge-Aware Dispatch (real MongoDB
 
       const batchAfter = await DispatchBatch.findOne({ batchId });
       expect(batchAfter.status).toBe(BatchStatus.EXPIRED);
+    });
+
+    it("ISSUE 1: keeps capacityReleased=false if Rider reconciliation fails/crashes, and recovers safely on retry without affecting unrelated orders", async () => {
+      const restaurantId = new mongoose.Types.ObjectId();
+      const order1 = await Order.create(makeOrderDoc({ restaurant: restaurantId }));
+      await Order.create(makeOrderDoc({ restaurant: restaurantId }));
+      // Rider also holds 1 legitimate active order unrelated to this batch.
+      const legitimateOrder = await Order.create(makeOrderDoc({ restaurant: restaurantId }));
+      const rider = await Rider.create({
+        user: new mongoose.Types.ObjectId(),
+        status: RiderStatus.BUSY,
+        capacity: 4,
+        activeOrders: 3, // 1 legitimate + 2 leaked by crashed batch
+        currentLocation: { type: "Point", coordinates: [77.595, 12.9718] },
+      });
+      await Order.findByIdAndUpdate(legitimateOrder._id, {
+        $set: { rider: rider._id, dispatchStatus: DispatchStatus.ASSIGNED },
+      });
+
+      const batchId = `batch-issue1-${new mongoose.Types.ObjectId()}`;
+      await DispatchBatch.create({
+        batchId,
+        rider: rider._id,
+        orders: [order1._id, (await Order.create(makeOrderDoc({ restaurant: restaurantId })))._id],
+        status: BatchStatus.ACCEPTING,
+        capacityReserved: true,
+        capacityReleased: false,
+        expiresAt: new Date(now.getTime() + 30_000),
+      });
+
+      // Inject deterministic crash right during Rider.findOneAndUpdate before capacityReleased is flipped.
+      const spy = vi.spyOn(Rider, "findOneAndUpdate").mockRejectedValueOnce(new Error("Simulated crash during capacity release"));
+      await expect(
+        rollbackBatchState(batchId, { terminalStatus: BatchStatus.FAILED, now })
+      ).rejects.toThrow("Simulated crash during capacity release");
+      spy.mockRestore();
+
+      // capacityReleased MUST still be false after the failed rider update.
+      const afterCrash = await DispatchBatch.findOne({ batchId });
+      expect(afterCrash.capacityReleased).toBe(false);
+      expect((await Rider.findById(rider._id)).activeOrders).toBe(3);
+
+      // Recovery retry reconciles rider capacity down to 1 (preserving legitimate order!) and flips capacityReleased=true.
+      const later = new Date(Date.now() + 15_000);
+      const recovery = await reconcileDispatchBatches({ graceMs: 10_000, now: later, queue: makeFakeQueue() });
+      expect(recovery.recovered).toBe(1);
+
+      const afterRecovery = await DispatchBatch.findOne({ batchId });
+      expect(afterRecovery.capacityReleased).toBe(true);
+      expect(afterRecovery.redispatchCompleted).toBe(true);
+      expect(afterRecovery.status).toBe(BatchStatus.FAILED);
+      expect((await Rider.findById(rider._id)).activeOrders).toBe(1);
+
+      // Repeated recovery is a strict no-op and never decrements the legitimate order.
+      const repeat = await reconcileDispatchBatches({ graceMs: 10_000, now: later, queue: makeFakeQueue() });
+      expect(repeat.scanned).toBe(0);
+      expect(repeat.recovered).toBe(0);
+      expect((await Rider.findById(rider._id)).activeOrders).toBe(1);
+    });
+
+    it("ISSUE 2: recovers terminal EXPIRED batch with redispatchCompleted=false even when DispatchOutbox was already PUBLISHED", async () => {
+      const restaurantId = new mongoose.Types.ObjectId();
+      const order1 = await Order.create(
+        makeOrderDoc({ restaurant: restaurantId, dispatchStatus: DispatchStatus.DISPATCHING })
+      );
+      const order2 = await Order.create(
+        makeOrderDoc({ restaurant: restaurantId, dispatchStatus: DispatchStatus.DISPATCHING })
+      );
+      const rider = await Rider.create({
+        user: new mongoose.Types.ObjectId(),
+        status: RiderStatus.AVAILABLE,
+        capacity: 2,
+        activeOrders: 0,
+        currentLocation: { type: "Point", coordinates: [77.595, 12.9718] },
+      });
+
+      // Both orders already had PUBLISHED outbox rows from the initial dispatch before expiry.
+      await DispatchOutbox.create([
+        { order: order1._id, eventType: "ORDER_READY", status: OutboxStatus.PUBLISHED, attempts: 1 },
+        { order: order2._id, eventType: "ORDER_READY", status: OutboxStatus.PUBLISHED, attempts: 1 },
+      ]);
+
+      // Simulate crash immediately after processOfferExpiryJob marked batch EXPIRED, BEFORE re-dispatching orders.
+      const batchId = `batch-issue2-${new mongoose.Types.ObjectId()}`;
+      await DispatchBatch.create({
+        batchId,
+        rider: rider._id,
+        orders: [order1._id, order2._id],
+        status: BatchStatus.EXPIRED,
+        redispatchCompleted: false,
+        expiresAt: new Date(now.getTime() - 1_000),
+      });
+
+      const queue = makeFakeQueue();
+      const later = new Date(Date.now() + 15_000);
+      const recovery = await reconcileDispatchBatches({ graceMs: 10_000, now: later, queue });
+      expect(recovery.recovered).toBe(1);
+      expect(recovery.ordersRequeued).toBe(2);
+      expect(queue.add).toHaveBeenCalledTimes(2);
+
+      const batchAfter = await DispatchBatch.findOne({ batchId });
+      expect(batchAfter.redispatchCompleted).toBe(true);
+
+      // Duplicate recovery sweep is a strict no-op.
+      const second = await reconcileDispatchBatches({ graceMs: 10_000, now: later, queue });
+      expect(second.scanned).toBe(0);
+      expect(queue.add).toHaveBeenCalledTimes(2);
+
+      // Running duplicate processDispatchJob calls afterwards never creates duplicate PENDING offers.
+      const redis = makeFakeRedis(
+        [{ member: rider._id.toString(), distance: "0.05" }],
+        makeRiderLastSeenMap([rider], later.toISOString())
+      );
+      await Promise.all([
+        processDispatchJob(order1._id.toString(), { redis, queue, now: later }),
+        processDispatchJob(order1._id.toString(), { redis, queue, now: later }),
+      ]);
+      expect(
+        await RiderOffer.countDocuments({ order: order1._id, status: OfferStatus.PENDING })
+      ).toBeLessThanOrEqual(1);
+      expect(
+        await RiderOffer.countDocuments({ order: order2._id, status: OfferStatus.PENDING })
+      ).toBeLessThanOrEqual(1);
+    });
+
+    it("finds a compatible batch partner beyond the first 10 busy/distant candidates deterministically", async () => {
+      const restaurantId = new mongoose.Types.ObjectId();
+      const primary = await Order.create(
+        makeOrderDoc({
+          restaurant: restaurantId,
+          pickupLocation: { type: "Point", coordinates: [77.5946, 12.9716] },
+          createdAt: new Date("2026-12-27T10:00:00.000Z"),
+        })
+      );
+
+      // Seed 12 older candidates: 6 too far away, 6 with active PENDING offers.
+      for (let i = 0; i < 6; i++) {
+        await Order.create(
+          makeOrderDoc({
+            restaurant: restaurantId,
+            pickupLocation: { type: "Point", coordinates: [77.65, 13.02] }, // > 1 km away
+            createdAt: new Date(Date.UTC(2026, 11, 27, 10, 0, i + 1)),
+          })
+        );
+      }
+      for (let i = 0; i < 6; i++) {
+        const busyOrder = await Order.create(
+          makeOrderDoc({
+            restaurant: restaurantId,
+            pickupLocation: { type: "Point", coordinates: [77.5947, 12.9717] },
+            createdAt: new Date(Date.UTC(2026, 11, 27, 10, 0, i + 7)),
+          })
+        );
+        await RiderOffer.create({
+          order: busyOrder._id,
+          rider: new mongoose.Types.ObjectId(),
+          status: OfferStatus.PENDING,
+          expiresAt: new Date(now.getTime() + 30_000),
+        });
+      }
+
+      // 13th candidate is valid, close, paid, READY, and has no active offer.
+      const validPartner = await Order.create(
+        makeOrderDoc({
+          restaurant: restaurantId,
+          pickupLocation: { type: "Point", coordinates: [77.5948, 12.9718] },
+          createdAt: new Date("2026-12-27T10:00:30.000Z"),
+        })
+      );
+
+      const found = await findCompatibleBatchPartner(primary, {
+        maxPickupDistanceKm: 1.0,
+        batchSize: 5,
+        maxScanned: 50,
+      });
+      expect(found).toBeTruthy();
+      expect(found._id.toString()).toBe(validPartner._id.toString());
+    });
+
+    it("returns null cleanly when scanning >10 candidates with no compatible partner", async () => {
+      const restaurantId = new mongoose.Types.ObjectId();
+      const primary = await Order.create(
+        makeOrderDoc({
+          restaurant: restaurantId,
+          pickupLocation: { type: "Point", coordinates: [77.5946, 12.9716] },
+        })
+      );
+      for (let i = 0; i < 12; i++) {
+        await Order.create(
+          makeOrderDoc({
+            restaurant: restaurantId,
+            pickupLocation: { type: "Point", coordinates: [77.65, 13.02] }, // > 1 km away
+            createdAt: new Date(Date.UTC(2026, 11, 27, 10, 1, i)),
+          })
+        );
+      }
+
+      const found = await findCompatibleBatchPartner(primary, {
+        maxPickupDistanceKm: 1.0,
+        batchSize: 5,
+        maxScanned: 50,
+      });
+      expect(found).toBeNull();
     });
   });
 

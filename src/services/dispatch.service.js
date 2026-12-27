@@ -503,58 +503,99 @@ export function buildBatchRouteSummary(primaryOrder, secondaryOrder, riderCoords
 /**
  * Bonus A: Finds one compatible unassigned, paid, READY order from the same restaurant
  * within `maxPickupDistanceKm` that has no active PENDING/ACCEPTED offer.
+ * Paginates deterministically in bounded chunks (default `batchSize = 25`, `maxScanned = 200`)
+ * so busy/far older orders do not hide compatible partners beyond the first 10 records,
+ * while never issuing an unbounded collection scan.
  * @param {object} primaryOrder
  * @param {object} [options]
+ * @param {number} [options.maxPickupDistanceKm]
+ * @param {number} [options.batchSize]
+ * @param {number} [options.maxScanned]
  * @returns {Promise<object | null>}
  */
 export async function findCompatibleBatchPartner(
   primaryOrder,
-  { maxPickupDistanceKm = getBatchMaxPickupDistanceKm() } = {}
+  {
+    maxPickupDistanceKm = getBatchMaxPickupDistanceKm(),
+    batchSize = 25,
+    maxScanned = 200,
+  } = {}
 ) {
   if (primaryOrder.paymentStatus !== PaymentStatus.PAID) return null;
   const pCoords = primaryOrder?.pickupLocation?.coordinates;
   if (!Array.isArray(pCoords) || pCoords.length !== 2) return null;
 
-  const candidates = await Order.find({
+  const pageSize = Math.max(1, Math.min(50, Math.floor(batchSize)));
+  const scanCap = Math.max(pageSize, Math.min(500, Math.floor(maxScanned)));
+  const baseFilter = {
     _id: { $ne: primaryOrder._id },
     restaurant: primaryOrder.restaurant,
     status: OrderStatus.READY,
     paymentStatus: PaymentStatus.PAID,
     rider: null,
-  })
-    .sort({ createdAt: 1, _id: 1 })
-    .limit(10);
+  };
 
-  if (candidates.length === 0) return null;
+  let scanned = 0;
+  let lastCreatedAt = null;
+  let lastId = null;
 
-  const candidateIds = candidates.map((o) => o._id);
-  const activeOffers = await RiderOffer.find({
-    order: { $in: candidateIds },
-    status: { $in: [OfferStatus.PENDING, OfferStatus.ACCEPTED] },
-  })
-    .select("order")
-    .lean();
-  const busyOrderIds = new Set(activeOffers.map((o) => o.order.toString()));
+  while (scanned < scanCap) {
+    const remaining = scanCap - scanned;
+    const limit = Math.min(pageSize, remaining);
+    const pageFilter =
+      lastId === null
+        ? baseFilter
+        : {
+            ...baseFilter,
+            $or: [
+              { createdAt: { $gt: lastCreatedAt } },
+              { createdAt: lastCreatedAt, _id: { $gt: lastId } },
+            ],
+          };
 
-  const compatible = [];
-  for (const cand of candidates) {
-    if (busyOrderIds.has(cand._id.toString())) continue;
-    const cCoords = cand?.pickupLocation?.coordinates;
-    if (!Array.isArray(cCoords) || cCoords.length !== 2) continue;
-    const separationKm = haversineDistanceKm(pCoords[0], pCoords[1], cCoords[0], cCoords[1]);
-    if (separationKm <= maxPickupDistanceKm) {
-      compatible.push({ order: cand, separationKm });
+    const candidates = await Order.find(pageFilter)
+      .sort({ createdAt: 1, _id: 1 })
+      .limit(limit);
+
+    if (candidates.length === 0) break;
+
+    scanned += candidates.length;
+    const tail = candidates[candidates.length - 1];
+    lastCreatedAt = tail.createdAt;
+    lastId = tail._id;
+
+    const candidateIds = candidates.map((o) => o._id);
+    const activeOffers = await RiderOffer.find({
+      order: { $in: candidateIds },
+      status: { $in: [OfferStatus.PENDING, OfferStatus.ACCEPTED] },
+    })
+      .select("order")
+      .lean();
+    const busyOrderIds = new Set(activeOffers.map((o) => o.order.toString()));
+
+    const compatible = [];
+    for (const cand of candidates) {
+      if (busyOrderIds.has(cand._id.toString())) continue;
+      const cCoords = cand?.pickupLocation?.coordinates;
+      if (!Array.isArray(cCoords) || cCoords.length !== 2) continue;
+      const separationKm = haversineDistanceKm(pCoords[0], pCoords[1], cCoords[0], cCoords[1]);
+      if (separationKm <= maxPickupDistanceKm) {
+        compatible.push({ order: cand, separationKm });
+      }
     }
+
+    if (compatible.length > 0) {
+      compatible.sort((a, b) => {
+        if (a.separationKm !== b.separationKm) return a.separationKm - b.separationKm;
+        return a.order._id.toString().localeCompare(b.order._id.toString());
+      });
+      return compatible[0].order;
+    }
+
+    if (candidates.length < limit) break;
   }
 
-  if (compatible.length === 0) return null;
-
-  compatible.sort((a, b) => {
-    if (a.separationKm !== b.separationKm) return a.separationKm - b.separationKm;
-    return a.order._id.toString().localeCompare(b.order._id.toString());
-  });
-
-  return compatible[0].order;
+  return null;
 }
 
 /**
@@ -832,8 +873,8 @@ export async function processDispatchJob(
 /**
  * Bonus A: Idempotent rollback/compensation for a DispatchBatch.
  * Safely unassigns any READY orders assigned by this batch, expires all batch offers,
- * and reconciles rider capacity down to actual assigned active orders without ever
- * double-decrementing capacity on repeated recovery invocations.
+ * and reconciles rider capacity down to actual assigned active orders BEFORE marking
+ * `capacityReleased: true` so a crash between the two writes is always recoverable.
  * @param {string} batchId
  * @param {object} [options]
  * @returns {Promise<{ rolledBack: boolean, terminalStatus?: string, orderIds?: string[], capacityReconciled?: boolean }>}
@@ -850,6 +891,7 @@ export async function rollbackBatchState(
   if (
     batch.status === BatchStatus.ACCEPTED ||
     ((batch.status === BatchStatus.FAILED || batch.status === BatchStatus.EXPIRED) &&
+      batch.redispatchCompleted &&
       (!batch.capacityReserved || batch.capacityReleased))
   ) {
     return {
@@ -895,43 +937,41 @@ export async function rollbackBatchState(
     { $set: { status: OfferStatus.EXPIRED, respondedAt: now } }
   );
 
-  // 3. Reconcile rider capacity safely using ground-truth active order count (100% idempotent).
+  // 3. Reconcile rider capacity FIRST using ground-truth active order count (100% idempotent),
+  //    and ONLY mark `capacityReleased: true` AFTER the rider update completes.
   let capacityReconciled = false;
   if (batch.capacityReserved && !batch.capacityReleased) {
-    const claimedRelease = await DispatchBatch.findOneAndUpdate(
-      { _id: batch._id, capacityReserved: true, capacityReleased: false },
-      { $set: { capacityReleased: true } },
-      { returnDocument: "after" }
-    );
-    if (claimedRelease) {
-      const rider = await Rider.findById(batch.rider).select("_id activeOrders status");
-      if (rider) {
-        const actualActive = await Order.countDocuments({
-          rider: rider._id,
-          status: { $in: ACTIVE_ASSIGNED_ORDER_STATUSES },
-        });
-        if (rider.activeOrders > actualActive) {
-          const update = { activeOrders: actualActive };
-          if (actualActive === 0 && rider.status === RiderStatus.BUSY) {
-            update.status = RiderStatus.AVAILABLE;
-          }
-          await Rider.findOneAndUpdate(
-            { _id: rider._id, activeOrders: rider.activeOrders },
-            { $set: update }
-          );
-          capacityReconciled = true;
+    const rider = await Rider.findById(batch.rider).select("_id activeOrders status");
+    if (rider) {
+      const actualActive = await Order.countDocuments({
+        rider: rider._id,
+        status: { $in: ACTIVE_ASSIGNED_ORDER_STATUSES },
+      });
+      if (rider.activeOrders > actualActive) {
+        const update = { activeOrders: actualActive };
+        if (actualActive === 0 && rider.status === RiderStatus.BUSY) {
+          update.status = RiderStatus.AVAILABLE;
         }
+        await Rider.findOneAndUpdate(
+          { _id: rider._id, activeOrders: rider.activeOrders },
+          { $set: update }
+        );
+        capacityReconciled = true;
       }
     }
+    await DispatchBatch.findOneAndUpdate(
+      { _id: batch._id, capacityReserved: true, capacityReleased: false },
+      { $set: { capacityReleased: true } }
+    );
   }
 
-  // 4. Mark batch terminal.
+  // 4. Mark batch terminal (leaving `redispatchCompleted: false` until caller finishes requeue/retry).
   await DispatchBatch.findOneAndUpdate(
     { _id: batch._id, status: { $nin: [BatchStatus.ACCEPTED] } },
     {
       $set: {
         status: terminalStatus,
-        completedAt: now,
+        completedAt: batch.completedAt || now,
         ...(reason ? { lastError: String(reason) } : {}),
       },
     }
@@ -947,8 +987,10 @@ export async function rollbackBatchState(
 
 /**
  * Bonus A: Recovers DispatchBatch records stuck in intermediate states
- * (`CREATING`, `ACCEPTING`, `ROLLING_BACK`) or expired `PENDING` batches whose
- * delayed expiry job never ran. Safe to call repeatedly (strictly idempotent).
+ * (`CREATING`, `ACCEPTING`, `ROLLING_BACK`), overdue `PENDING` batches whose
+ * delayed expiry job never ran, and terminal `EXPIRED`/`FAILED` batches whose
+ * post-expiry re-dispatch did not yet complete (`redispatchCompleted: false`).
+ * Safe to call repeatedly (strictly idempotent).
  * @param {object} [options]
  * @returns {Promise<{ scanned: number, recovered: number, ordersRequeued: number }>}
  */
@@ -969,6 +1011,11 @@ export async function reconcileDispatchBatches({
         status: BatchStatus.PENDING,
         expiresAt: { $lte: now },
       },
+      {
+        status: { $in: [BatchStatus.EXPIRED, BatchStatus.FAILED] },
+        redispatchCompleted: false,
+        updatedAt: { $lte: cutoff },
+      },
     ],
   })
     .sort({ updatedAt: 1 })
@@ -979,24 +1026,50 @@ export async function reconcileDispatchBatches({
 
   for (const batch of staleBatches) {
     const terminalStatus =
-      batch.status === BatchStatus.PENDING || batch.status === BatchStatus.CREATING
-        ? BatchStatus.EXPIRED
-        : BatchStatus.FAILED;
+      batch.status === BatchStatus.FAILED
+        ? BatchStatus.FAILED
+        : batch.status === BatchStatus.PENDING ||
+            batch.status === BatchStatus.CREATING ||
+            batch.status === BatchStatus.EXPIRED
+          ? BatchStatus.EXPIRED
+          : BatchStatus.FAILED;
 
     const res = await rollbackBatchState(batch.batchId, {
       terminalStatus,
-      reason: `Recovered stale ${batch.status} batch`,
+      reason:
+        batch.status === BatchStatus.EXPIRED || batch.status === BatchStatus.FAILED
+          ? batch.lastError || `Recovered incomplete redispatch for ${batch.status} batch`
+          : `Recovered stale ${batch.status} batch`,
       now,
     });
 
     if (res.rolledBack) {
       recovered += 1;
+      let allEnqueued = true;
       for (const orderId of batch.orders) {
         const order = await Order.findById(orderId).select("_id status rider");
         if (order && order.status === OrderStatus.READY && !order.rider) {
-          await triggerOrderDispatch(order._id, { queue });
-          ordersRequeued += 1;
+          // Force a durable outbox re-enqueue even if the initial ORDER_READY event was already PUBLISHED.
+          await DispatchOutbox.findOneAndUpdate(
+            { order: order._id },
+            {
+              $setOnInsert: { eventType: "ORDER_READY", attempts: 0 },
+              $set: { status: OutboxStatus.PENDING, lastError: null },
+            },
+            { upsert: true }
+          );
+          const dispatchRes = await triggerOrderDispatch(order._id, { queue });
+          if (dispatchRes.enqueued) {
+            ordersRequeued += 1;
+          } else {
+            allEnqueued = false;
+          }
         }
+      }
+      if (allEnqueued) {
+        await DispatchBatch.findByIdAndUpdate(batch._id, {
+          $set: { redispatchCompleted: true },
+        });
       }
     }
   }
@@ -1083,6 +1156,13 @@ export async function processOfferExpiryJob(
         maxActiveOrders,
       });
       results.push({ orderId: targetOrderId, ...nextRes });
+    }
+
+    // Mark redispatch completed ONLY AFTER all sibling orders were processed.
+    if (batch) {
+      await DispatchBatch.findByIdAndUpdate(batch._id, {
+        $set: { redispatchCompleted: true },
+      });
     }
 
     return {

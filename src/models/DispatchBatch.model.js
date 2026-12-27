@@ -84,6 +84,10 @@ const dispatchBatchSchema = new Schema(
       type: Boolean,
       default: false,
     },
+    redispatchCompleted: {
+      type: Boolean,
+      default: false,
+    },
     claimedOfferIds: {
       type: [{ type: Schema.Types.ObjectId, ref: "RiderOffer" }],
       default: [],
@@ -133,6 +137,7 @@ const dispatchBatchSchema = new Schema(
 // Fast lookup for recovery scans over intermediate states and expiry sweeps.
 dispatchBatchSchema.index({ status: 1, updatedAt: 1 });
 dispatchBatchSchema.index({ status: 1, expiresAt: 1 });
+dispatchBatchSchema.index({ status: 1, redispatchCompleted: 1, updatedAt: 1 });
 dispatchBatchSchema.index({ rider: 1, status: 1 });
 
 export const DispatchBatch =
