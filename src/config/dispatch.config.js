@@ -56,6 +56,32 @@ export function getBatchMaxPickupDistanceKm() {
 }
 
 /**
+ * Bonus B: Returns whether surge-aware deterministic rider scoring is enabled (default: true).
+ * @returns {boolean}
+ */
+export function isSurgeAssignmentEnabled() {
+  return process.env.ENABLE_SURGE_ASSIGNMENT !== "false";
+}
+
+/**
+ * Bonus B: Radius (km) used to count local demand for surge calculation (default: 5 km).
+ * @returns {number}
+ */
+export function getSurgeRadiusKm() {
+  const val = Number(process.env.SURGE_RADIUS_KM);
+  return Number.isFinite(val) && val > 0 ? val : 5;
+}
+
+/**
+ * Bonus B: Demand-to-supply ratio threshold classified as HIGH surge (default: 1.5).
+ * @returns {number}
+ */
+export function getSurgeHighRatio() {
+  const val = Number(process.env.SURGE_HIGH_RATIO);
+  return Number.isFinite(val) && val > 0 ? val : 1.5;
+}
+
+/**
  * Builds BullMQ-compatible Redis connection options from BULLMQ_REDIS_URL or REDIS_URL.
  * Sets `maxRetriesPerRequest: null` as required by BullMQ workers.
  * @param {string} [redisUrl]

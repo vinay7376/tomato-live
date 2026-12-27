@@ -16,7 +16,10 @@ import {
   getDispatchSearchRadiusKm,
   getMaxActiveOrdersPerRider,
   getOfferTimeoutSeconds,
+  getSurgeHighRatio,
+  getSurgeRadiusKm,
   isOrderBatchingEnabled,
+  isSurgeAssignmentEnabled,
 } from "../config/dispatch.config.js";
 import { BatchStatus, DispatchBatch } from "../models/DispatchBatch.model.js";
 import { DispatchOutbox, OutboxStatus } from "../models/DispatchOutbox.model.js";
@@ -25,7 +28,7 @@ import { Rider, RiderStatus } from "../models/Rider.model.js";
 import { OfferStatus, RiderOffer } from "../models/RiderOffer.model.js";
 import { enqueueOfferExpiry, enqueueOrderDispatch } from "../queues/dispatch.queue.js";
 import { haversineDistanceKm } from "../utils/eta.js";
-import { discoverNearbyEligibleRiders } from "./riderLocation.service.js";
+import { discoverNearbyEligibleRiders, getOfflineThresholdSeconds } from "./riderLocation.service.js";
 
 /**
  * Helper to construct an application error with HTTP statusCode and code.
@@ -330,6 +333,121 @@ export async function selectNearestEligibleRiders(
 }
 
 /**
+ * Bonus B: Computes deterministic local demand-to-supply surge metrics around an order's pickup point.
+ * Counts only actual unassigned, PAID, READY orders in MongoDB within `surgeRadiusKm`.
+ * Never alters order pricing or customer charges.
+ * @param {object} order
+ * @param {Array<object>} eligibleCandidates
+ * @param {object} [options]
+ * @returns {Promise<{ localDemand: number, localSupply: number, surgeRatio: number, surgeLevel: "NEUTRAL"|"ELEVATED"|"HIGH" }>}
+ */
+export async function computeLocalSurgeMetrics(
+  order,
+  eligibleCandidates = [],
+  { surgeRadiusKm = getSurgeRadiusKm(), surgeHighRatio = getSurgeHighRatio() } = {}
+) {
+  const coords = order?.pickupLocation?.coordinates;
+  let localDemand = 0;
+
+  if (Array.isArray(coords) && coords.length === 2) {
+    const [refLon, refLat] = coords;
+    const readyUnassigned = await Order.find({
+      status: OrderStatus.READY,
+      paymentStatus: PaymentStatus.PAID,
+      rider: null,
+    })
+      .select("pickupLocation")
+      .lean();
+
+    for (const candidateOrder of readyUnassigned) {
+      const oCoords = candidateOrder?.pickupLocation?.coordinates;
+      if (!Array.isArray(oCoords) || oCoords.length !== 2) continue;
+      const dist = haversineDistanceKm(refLon, refLat, oCoords[0], oCoords[1]);
+      if (dist <= surgeRadiusKm) {
+        localDemand += 1;
+      }
+    }
+  }
+
+  const localSupply = eligibleCandidates.length;
+  const rawRatio = localSupply > 0 ? localDemand / localSupply : localDemand;
+  const surgeRatio = Math.round(rawRatio * 100) / 100;
+
+  let surgeLevel = "NEUTRAL";
+  if (surgeRatio >= surgeHighRatio) {
+    surgeLevel = "HIGH";
+  } else if (surgeRatio >= 1.0) {
+    surgeLevel = "ELEVATED";
+  }
+
+  return { localDemand, localSupply, surgeRatio, surgeLevel };
+}
+
+/**
+ * Bonus B: Deterministically ranks eligible riders using distance and (when surge is ELEVATED/HIGH)
+ * fairness (activeOrders), freshness, and remaining capacity. No randomness; stable tie-breakers.
+ * When surge is NEUTRAL, preserves exact nearest-rider ordering.
+ * @param {Array<object>} candidates
+ * @param {{ localDemand: number, localSupply: number, surgeRatio: number, surgeLevel: string }} surgeMetrics
+ * @param {object} [options]
+ * @returns {Array<object>}
+ */
+export function rankSurgeAwareRiders(
+  candidates,
+  surgeMetrics,
+  { now = new Date(), offlineThresholdSeconds = getOfflineThresholdSeconds(), enabled = isSurgeAssignmentEnabled() } = {}
+) {
+  const threshold = Math.max(1, offlineThresholdSeconds);
+
+  const scored = candidates.map((c) => {
+    const activeOrders = c.activeOrders ?? 0;
+    const remainingCapacity = c.remainingCapacity ?? 1;
+    const lastSeenMs = c.lastSeen ? new Date(c.lastSeen).getTime() : now.getTime();
+    const ageSeconds = Math.max(0, (now.getTime() - lastSeenMs) / 1000);
+    const stalenessFactor = Math.min(1, ageSeconds / threshold);
+
+    const isSurgeActive = enabled && surgeMetrics.surgeLevel !== "NEUTRAL";
+    const candidateScore = isSurgeActive
+      ? Math.round(
+          (c.distanceKm + activeOrders * 0.6 + stalenessFactor * 0.35 - Math.min(remainingCapacity - 1, 2) * 0.25) *
+            1000
+        ) / 1000
+      : c.distanceKm;
+
+    const selectionReason = isSurgeActive
+      ? `SURGE_${surgeMetrics.surgeLevel}_BALANCED`
+      : "NEAREST_ELIGIBLE";
+
+    return {
+      ...c,
+      candidateScore,
+      surgeMetadata: {
+        surgeRatio: surgeMetrics.surgeRatio,
+        surgeLevel: surgeMetrics.surgeLevel,
+        localDemand: surgeMetrics.localDemand,
+        localSupply: surgeMetrics.localSupply,
+        distanceKm: c.distanceKm,
+        activeOrders,
+        remainingCapacity,
+        candidateScore,
+        selectionReason,
+      },
+    };
+  });
+
+  scored.sort((a, b) => {
+    if (a.candidateScore !== b.candidateScore) return a.candidateScore - b.candidateScore;
+    if (a.distanceKm !== b.distanceKm) return a.distanceKm - b.distanceKm;
+    if ((a.activeOrders ?? 0) !== (b.activeOrders ?? 0)) {
+      return (a.activeOrders ?? 0) - (b.activeOrders ?? 0);
+    }
+    return String(a.riderId).localeCompare(String(b.riderId));
+  });
+
+  return scored;
+}
+
+/**
  * Bonus A: Computes a deterministic straight-line route summary for two batched orders.
  * Clearly labeled `straight-line-approximate` (does not claim road routing).
  * @param {object} primaryOrder
@@ -458,6 +576,9 @@ export async function processDispatchJob(
     maxActiveOrders = getMaxActiveOrdersPerRider(),
     enableBatching = isOrderBatchingEnabled(),
     batchMaxPickupDistanceKm = getBatchMaxPickupDistanceKm(),
+    enableSurge = isSurgeAssignmentEnabled(),
+    surgeRadiusKm = getSurgeRadiusKm(),
+    surgeHighRatio = getSurgeHighRatio(),
   } = {}
 ) {
   const order = await Order.findById(orderId);
@@ -537,7 +658,15 @@ export async function processDispatchJob(
     return { status: "NO_RIDER_AVAILABLE" };
   }
 
-  const rankedCandidates = rawCandidates;
+  // Bonus B: Deterministic demand-to-supply surge scoring (preserves nearest-rider when neutral).
+  const surgeMetrics = await computeLocalSurgeMetrics(order, rawCandidates, {
+    surgeRadiusKm,
+    surgeHighRatio,
+  });
+  const rankedCandidates = rankSurgeAwareRiders(rawCandidates, surgeMetrics, {
+    now,
+    enabled: enableSurge,
+  });
 
   const expiresAt = new Date(now.getTime() + timeoutSeconds * 1000);
   const attemptNumber = previousOffers.length + 1;
@@ -566,6 +695,7 @@ export async function processDispatchJob(
             offers: [],
             status: BatchStatus.CREATING,
             routeSummary,
+            surgeMetadata: batchRider.surgeMetadata,
             reservedSlotCount: 2,
             capacityReserved: false,
             capacityReleased: false,
@@ -585,6 +715,7 @@ export async function processDispatchJob(
             batchId,
             batchOrders: batchOrderIds,
             routeSummary,
+            surgeMetadata: batchRider.surgeMetadata,
           });
 
           const partnerPrevCount = await RiderOffer.countDocuments({ order: partner._id });
@@ -600,6 +731,7 @@ export async function processDispatchJob(
             batchId,
             batchOrders: batchOrderIds,
             routeSummary,
+            surgeMetadata: batchRider.surgeMetadata,
           });
 
           await DispatchBatch.findByIdAndUpdate(batchDoc._id, {
@@ -630,6 +762,7 @@ export async function processDispatchJob(
             orderIds: batchOrderIds,
             riderId: batchRider.riderId,
             routeSummary,
+            surgeMetadata: batchRider.surgeMetadata,
             expiresAt: expiresAt.toISOString(),
           };
         } catch (err) {
@@ -664,6 +797,7 @@ export async function processDispatchJob(
       distanceKm: selected.distanceKm,
       offeredAt: now,
       expiresAt,
+      surgeMetadata: selected.surgeMetadata,
     });
   } catch (err) {
     // Partial unique index caught a concurrent worker creating an active offer first.
@@ -690,6 +824,7 @@ export async function processDispatchJob(
     offerId: offer._id.toString(),
     riderId: selected.riderId,
     attemptNumber,
+    surgeMetadata: selected.surgeMetadata,
     expiresAt: expiresAt.toISOString(),
   };
 }

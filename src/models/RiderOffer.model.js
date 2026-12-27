@@ -82,6 +82,11 @@ const riderOfferSchema = new Schema(
       type: Schema.Types.Mixed,
       default: null,
     },
+    // Bonus B: Deterministic surge-aware selection evidence (internal/dispatch observability).
+    surgeMetadata: {
+      type: Schema.Types.Mixed,
+      default: null,
+    },
   },
   {
     timestamps: true,

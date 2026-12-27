@@ -275,6 +275,7 @@ router.get("/:id/offers", authenticateJWT, isRider, async (req, res, next) => {
                 routeSummary: offer.routeSummary ?? null,
               }
             : {}),
+          ...(offer.surgeMetadata ? { surgeMetadata: offer.surgeMetadata } : {}),
           order: offer.order
             ? {
                 id: orderId,

@@ -7,9 +7,11 @@ import { OfferStatus, RiderOffer } from "../src/models/RiderOffer.model.js";
 import {
   acceptRiderOffer,
   buildBatchRouteSummary,
+  computeLocalSurgeMetrics,
   findCompatibleBatchPartner,
   processDispatchJob,
   processOfferExpiryJob,
+  rankSurgeAwareRiders,
   reconcileDispatchBatches,
   rollbackBatchState,
 } from "../src/services/dispatch.service.js";
@@ -808,4 +810,134 @@ describe("Bonus A & B: Two-Order Batching and Surge-Aware Dispatch (real MongoDB
     });
   });
 
+  describe("Bonus B: Surge-Aware Deterministic Rider Assignment", () => {
+    it("preserves exact nearest-rider ordering when demand is NEUTRAL", async () => {
+      const order = await Order.create(makeOrderDoc());
+      const candidates = [
+        { riderId: "rider-near", distanceKm: 0.2, activeOrders: 1, remainingCapacity: 1, lastSeen: now },
+        { riderId: "rider-far", distanceKm: 1.0, activeOrders: 0, remainingCapacity: 2, lastSeen: now },
+      ];
+
+      const metrics = await computeLocalSurgeMetrics(order, candidates, {
+        surgeRadiusKm: 5,
+        surgeHighRatio: 1.5,
+      });
+      expect(metrics.surgeLevel).toBe("NEUTRAL");
+      expect(metrics.surgeRatio).toBe(0.5);
+
+      const ranked = rankSurgeAwareRiders(candidates, metrics, { now, enabled: true });
+      expect(ranked[0].riderId).toBe("rider-near");
+      expect(ranked[0].surgeMetadata.selectionReason).toBe("NEAREST_ELIGIBLE");
+      expect(ranked[0].candidateScore).toBe(0.2);
+    });
+
+    it("balances load, freshness, and remaining capacity deterministically during HIGH surge", async () => {
+      // 4 unassigned paid READY orders in the same 5km zone vs 2 riders -> ratio 2.0 (HIGH)
+      const restaurantId = new mongoose.Types.ObjectId();
+      const [order] = await Promise.all([
+        Order.create(makeOrderDoc({ restaurant: restaurantId })),
+        Order.create(makeOrderDoc({ restaurant: restaurantId })),
+        Order.create(makeOrderDoc({ restaurant: restaurantId })),
+        Order.create(makeOrderDoc({ restaurant: restaurantId })),
+      ]);
+
+      const stalePing = new Date(now.getTime() - 45_000);
+      const busyNearRider = {
+        riderId: "rider-busy-near",
+        distanceKm: 0.3,
+        activeOrders: 1,
+        remainingCapacity: 1,
+        lastSeen: stalePing,
+      };
+      const idleFreshRider = {
+        riderId: "rider-idle-fresh",
+        distanceKm: 0.55,
+        activeOrders: 0,
+        remainingCapacity: 2,
+        lastSeen: now,
+      };
+
+      const metrics = await computeLocalSurgeMetrics(order, [busyNearRider, idleFreshRider], {
+        surgeRadiusKm: 5,
+        surgeHighRatio: 1.5,
+      });
+      expect(metrics.localDemand).toBe(4);
+      expect(metrics.localSupply).toBe(2);
+      expect(metrics.surgeRatio).toBe(2);
+      expect(metrics.surgeLevel).toBe("HIGH");
+
+      // Identical inputs yield identical deterministic ranking regardless of input ordering.
+      const rank1 = rankSurgeAwareRiders([busyNearRider, idleFreshRider], metrics, {
+        now,
+        offlineThresholdSeconds: 60,
+        enabled: true,
+      });
+      const rank2 = rankSurgeAwareRiders([idleFreshRider, busyNearRider], metrics, {
+        now,
+        offlineThresholdSeconds: 60,
+        enabled: true,
+      });
+
+      expect(rank1[0].riderId).toBe("rider-idle-fresh");
+      expect(rank1[0].surgeMetadata.selectionReason).toBe("SURGE_HIGH_BALANCED");
+      expect(rank1.map((c) => c.riderId)).toEqual(rank2.map((c) => c.riderId));
+      expect(rank1[0].candidateScore).toBe(rank2[0].candidateScore);
+    });
+
+    it("stores surgeMetadata on created offers without altering customer order pricing", async () => {
+      const order = await Order.create(makeOrderDoc({ totalAmount: 420 }));
+      await Order.create(makeOrderDoc({ totalAmount: 310 }));
+      await Order.create(makeOrderDoc({ totalAmount: 199 }));
+
+      const rider = await Rider.create({
+        user: new mongoose.Types.ObjectId(),
+        status: RiderStatus.AVAILABLE,
+        capacity: 2,
+        activeOrders: 0,
+        currentLocation: { type: "Point", coordinates: [77.595, 12.9718] },
+      });
+
+      const redis = makeFakeRedis(
+        [{ member: rider._id.toString(), distance: "0.1" }],
+        makeRiderLastSeenMap([rider], now.toISOString())
+      );
+      const queue = makeFakeQueue();
+
+      const res = await processDispatchJob(order._id.toString(), {
+        redis,
+        queue,
+        now,
+        enableBatching: false,
+      });
+      expect(res.status).toBe("OFFER_CREATED");
+      expect(res.surgeMetadata).toBeDefined();
+      expect(res.surgeMetadata.surgeLevel).toBe("HIGH");
+      expect(res.surgeMetadata.localDemand).toBe(3);
+      expect(res.surgeMetadata.localSupply).toBe(1);
+
+      const savedOffer = await RiderOffer.findById(res.offerId);
+      expect(savedOffer.surgeMetadata.surgeLevel).toBe("HIGH");
+
+      const refreshedOrder = await Order.findById(order._id);
+      expect(refreshedOrder.totalAmount).toBe(420);
+    });
+
+    it("returns NO_RIDER_AVAILABLE cleanly when no eligible riders exist", async () => {
+      const order = await Order.create(makeOrderDoc());
+      const redis = makeFakeRedis([], new Map());
+      const queue = makeFakeQueue();
+
+      const res = await processDispatchJob(order._id.toString(), { redis, queue, now });
+      expect(res.status).toBe("NO_RIDER_AVAILABLE");
+    });
+
+    it("breaks ties deterministically by riderId when score, distance, and activeOrders match", () => {
+      const surgeMetrics = { localDemand: 2, localSupply: 2, surgeRatio: 1.0, surgeLevel: "ELEVATED" };
+      const cB = { riderId: "rider-b", distanceKm: 0.5, activeOrders: 0, remainingCapacity: 2, lastSeen: now };
+      const cA = { riderId: "rider-a", distanceKm: 0.5, activeOrders: 0, remainingCapacity: 2, lastSeen: now };
+
+      const ranked = rankSurgeAwareRiders([cB, cA], surgeMetrics, { now, enabled: true });
+      expect(ranked.map((r) => r.riderId)).toEqual(["rider-a", "rider-b"]);
+    });
+  });
 });

@@ -67,6 +67,10 @@ const dispatchBatchSchema = new Schema(
       type: Schema.Types.Mixed,
       default: null,
     },
+    surgeMetadata: {
+      type: Schema.Types.Mixed,
+      default: null,
+    },
     reservedSlotCount: {
       type: Number,
       default: 2,
