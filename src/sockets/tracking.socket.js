@@ -106,9 +106,12 @@ export async function buildTrackingSnapshot(orderId) {
   });
 
   const snapshot = {
+    id: order._id.toString(),
     orderId: order._id.toString(),
     orderNumber: order.orderNumber,
     status: order.status,
+    totalAmount: order.totalAmount,
+    total: order.totalAmount,
     paymentStatus: order.paymentStatus,
     dispatchStatus: order.dispatchStatus,
     pickupLocation: order.pickupLocation?.coordinates

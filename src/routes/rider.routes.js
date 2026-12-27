@@ -1,7 +1,6 @@
 /**
  * Rider Routes for Tomato Live Backend
- * Handles authenticated rider location updates (Phase 4).
- * Offer acceptance and retrieval endpoints remain Phase 1 scaffolds for Phase 5.
+ * Handles authenticated rider location updates, offer retrieval, and atomic offer acceptance.
  * @module routes/rider.routes
  */
 
@@ -245,24 +244,31 @@ router.get("/:id/offers", authenticateJWT, isRider, async (req, res, next) => {
       status: rider.status,
       activeOrders: rider.activeOrders,
       capacity: rider.capacity,
-      offers: offers.map((offer) => ({
-        id: offer._id.toString(),
-        status: offer.status,
-        attemptNumber: offer.attemptNumber,
-        distanceKm: offer.distanceKm,
-        offeredAt: offer.offeredAt,
-        expiresAt: offer.expiresAt,
-        respondedAt: offer.respondedAt,
-        order: offer.order
-          ? {
-              id: offer.order._id.toString(),
-              orderNumber: offer.order.orderNumber,
-              status: offer.order.status,
-              totalAmount: offer.order.totalAmount,
-              dispatchStatus: offer.order.dispatchStatus,
-            }
-          : null,
-      })),
+      offers: offers.map((offer) => {
+        const offerId = offer._id.toString();
+        const orderId = offer.order ? offer.order._id.toString() : null;
+        return {
+          id: offerId,
+          offer_id: offerId,
+          order_id: orderId,
+          status: offer.status,
+          attemptNumber: offer.attemptNumber,
+          distanceKm: offer.distanceKm,
+          offeredAt: offer.offeredAt,
+          expiresAt: offer.expiresAt,
+          respondedAt: offer.respondedAt,
+          order: offer.order
+            ? {
+                id: orderId,
+                orderNumber: offer.order.orderNumber,
+                status: offer.order.status,
+                totalAmount: offer.order.totalAmount,
+                total: offer.order.totalAmount,
+                dispatchStatus: offer.order.dispatchStatus,
+              }
+            : null,
+        };
+      }),
       pagination: {
         page,
         limit,

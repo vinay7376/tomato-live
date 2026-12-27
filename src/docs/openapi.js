@@ -139,6 +139,7 @@ export const openApiSpec = {
           rider: { nullable: true, description: "Assigned rider ID/object or null" },
           items: { type: "array", items: { $ref: "#/components/schemas/OrderItemInput" } },
           totalAmount: { type: "number", example: 500 },
+          total: { type: "number", description: "Alias of server-calculated totalAmount", example: 500 },
           pickupLocation: { $ref: "#/components/schemas/GeoPoint" },
           dispatchFailureReason: { type: "string", nullable: true },
           cancellationReason: { type: "string" },
@@ -162,12 +163,15 @@ export const openApiSpec = {
       TrackingSnapshot: {
         type: "object",
         properties: {
+          id: { type: "string" },
           orderId: { type: "string" },
           orderNumber: { type: "string" },
           status: {
             type: "string",
             enum: ["PLACED", "ACCEPTED", "READY", "PICKED_UP", "DELIVERED", "CANCELLED"],
           },
+          totalAmount: { type: "number", example: 500 },
+          total: { type: "number", description: "Alias of server-calculated totalAmount", example: 500 },
           paymentStatus: {
             type: "string",
             enum: ["PENDING", "PAID", "FAILED", "REFUNDED"],
@@ -679,6 +683,8 @@ export const openApiSpec = {
                         type: "object",
                         properties: {
                           id: { type: "string" },
+                          offer_id: { type: "string", description: "Alias of id (RiderOffer ID)" },
+                          order_id: { type: "string", nullable: true, description: "Associated Order ID" },
                           status: { type: "string", enum: ["PENDING", "ACCEPTED", "EXPIRED", "REJECTED"] },
                           attemptNumber: { type: "integer" },
                           distanceKm: { type: "number", nullable: true },

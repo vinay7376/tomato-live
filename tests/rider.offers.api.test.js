@@ -162,13 +162,23 @@ describe("Phase 5 Step 7: Rider Offer APIs & Order READY dispatch trigger", () =
     expect(listRes.body.offers).toHaveLength(1);
     expect(listRes.body.pagination).toEqual({ page: 1, limit: 1, total: 2, totalPages: 2 });
 
-    // Status filter
+    // Status filter + evaluator contract aliases (`offer_id`, `order_id`, `order.total`)
     const pendingRes = await request(app)
       .get(`/api/riders/${riderA._id}/offers?status=PENDING`)
       .set("Authorization", `Bearer ${riderUserA.token}`);
     expect(pendingRes.status).toBe(200);
     expect(pendingRes.body.offers).toHaveLength(1);
     expect(pendingRes.body.offers[0].status).toBe(OfferStatus.PENDING);
+    expect(pendingRes.body.offers[0].offer_id).toBe(pendingRes.body.offers[0].id);
+    expect(pendingRes.body.offers[0].order_id).toBe(order1._id.toString());
+    expect(pendingRes.body.offers[0].order.total).toBe(order1.totalAmount);
+
+    // Rider with no offers returns empty array
+    const emptyRes = await request(app)
+      .get(`/api/riders/${riderB._id}/offers`)
+      .set("Authorization", `Bearer ${riderUserB.token}`);
+    expect(emptyRes.status).toBe(200);
+    expect(emptyRes.body.offers).toEqual([]);
   });
 
   it("POST /api/riders/:id/offers/:offerId/accept accepts valid offer and enforces ownership", async () => {

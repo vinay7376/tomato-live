@@ -261,7 +261,7 @@ Implemented in `src/routes/support.routes.js` and `src/services/support.service.
 
 At 50,000 orders/day (~`0.58` orders/sec average, ~`5–10` orders/sec peak):
 
-- **Current baseline verified:** `300` orders / `100` riders in `158.6s` (`103.56 RPS`, `0` 5xx, `0` double assignments, `0` capacity violations).
+- **Current G2 simulator verified:** `300` orders / `100` moving riders (`600` movement updates, avg `154.3` m, max `207.71` m) in `158.28s` (`13,204` requests, `83.42 RPS`, `0` 5xx, `0` double assignments, `0` capacity violations).
 - **Known optimizations before heavy multi-region scale:**
   1. Batch `filterOnlineRiderCandidates` Redis `GET` calls into a single `MGET`.
   2. Make `findNearbyRiderCandidates` `COUNT` configurable above `50` for dense hubs.

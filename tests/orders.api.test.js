@@ -86,8 +86,29 @@ describe("Phase 3 Steps 2-7: Orders API & State Machine", () => {
       expect(res.body.order.status).toBe(OrderStatus.PLACED);
       expect(res.body.order.paymentStatus).toBe(PaymentStatus.PENDING);
       expect(res.body.order.totalAmount).toBe(436); // 2*150.5 + 3*45
+      expect(res.body.order.total).toBe(436);
       expect(res.body.order.customer.toString()).toBe(customerA.user._id.toString());
       expect(res.body.order.restaurant.toString()).toBe(restaurantA.user._id.toString());
+
+      // Verify GET /api/orders/:id also exposes `id`, `status`, `total` matching `totalAmount`
+      const getRes = await request(app)
+        .get(`/api/orders/${res.body.order.id}`)
+        .set("Authorization", `Bearer ${customerA.token}`);
+      expect(getRes.status).toBe(200);
+      expect(getRes.body.order.id).toBe(res.body.order.id);
+      expect(getRes.body.order.status).toBe(OrderStatus.PLACED);
+      expect(getRes.body.order.total).toBe(436);
+      expect(getRes.body.order.totalAmount).toBe(436);
+
+      // Verify GET /api/orders/:id/track exposes `id`, `status`, `total`
+      const trackRes = await request(app)
+        .get(`/api/orders/${res.body.order.id}/track`)
+        .set("Authorization", `Bearer ${customerA.token}`);
+      expect(trackRes.status).toBe(200);
+      expect(trackRes.body.id).toBe(res.body.order.id);
+      expect(trackRes.body.status).toBe(OrderStatus.PLACED);
+      expect(trackRes.body.total).toBe(436);
+      expect(trackRes.body.totalAmount).toBe(436);
     });
 
     it("rejects non-customer roles with 403", async () => {
@@ -174,6 +195,9 @@ describe("Phase 3 Steps 2-7: Orders API & State Machine", () => {
       expect(second.status).toBe(200);
       expect(second.body.idempotentReplay).toBe(true);
       expect(second.body.order.id).toBe(first.body.order.id);
+      expect(second.body.order.status).toBe(OrderStatus.PLACED);
+      expect(second.body.order.totalAmount).toBe(120);
+      expect(second.body.order.total).toBe(second.body.order.totalAmount);
       expect(await Order.countDocuments({ customer: customerA.user._id })).toBe(1);
     });
 

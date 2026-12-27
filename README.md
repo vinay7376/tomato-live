@@ -232,12 +232,12 @@ Verified moving-rider run (`baseline-2026-12-26T15-53-05-212Z`, `158.28s`, separ
 | `POST` | `/api/auth/register` | Public | Register `customer`, `restaurant`, or `rider` (blocks `admin`) |
 | `POST` | `/api/auth/login` | Public | Authenticate and receive signed JWT |
 | `GET` | `/api/auth/me` | Bearer JWT | Current authenticated user profile |
-| `POST` | `/api/orders` | Customer JWT | Create order (`Idempotency-Key` optional; server-side totals) |
-| `GET` | `/api/orders/:id` | Bearer JWT | Get order (customer/restaurant owner, assigned rider, or admin) |
+| `POST` | `/api/orders` | Customer JWT | Create order (`Idempotency-Key` optional; server-side `total` / `totalAmount`) |
+| `GET` | `/api/orders/:id` | Bearer JWT | Get order (`id`, `status`, `total`, `totalAmount`; IDOR protected) |
 | `POST` | `/api/orders/:id/status` | Bearer JWT | Transition order along legal state machine |
-| `GET` | `/api/orders/:id/track` | Bearer JWT | Persisted tracking snapshot + straight-line approximate ETA |
+| `GET` | `/api/orders/:id/track` | Bearer JWT | Persisted tracking snapshot (`id`, `status`, `total`, ETA) |
 | `POST` | `/api/riders/:id/location` | Rider JWT | Update own GPS location in Redis GEO + MongoDB + Socket.IO |
-| `GET` | `/api/riders/:id/offers` | Rider JWT | Paginated offers for own rider profile (`?status=&page=&limit=`) |
+| `GET` | `/api/riders/:id/offers` | Rider JWT | Paginated offers (`offer_id`, `order_id`, status, pagination) |
 | `POST` | `/api/riders/:id/offers/:offerId/accept` | Rider JWT | Atomically accept pending unexpired offer |
 | `POST` | `/api/payments/webhook` | `X-Signature` HMAC | Raw-body HMAC-SHA256 payment webhook (`payment.succeeded`) |
 | `GET` | `/api/payments/health` | Public | Non-sensitive indicator whether `WEBHOOK_SECRET` is configured |

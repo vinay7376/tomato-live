@@ -49,6 +49,7 @@ function serializeOrder(order) {
     rider: data.rider ?? null,
     items: data.items,
     totalAmount: data.totalAmount,
+    total: data.totalAmount,
     dispatchStatus: data.dispatchStatus ?? DispatchStatus.NONE,
     createdAt: data.createdAt,
     updatedAt: data.updatedAt,
