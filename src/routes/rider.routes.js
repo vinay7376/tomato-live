@@ -156,11 +156,21 @@ router.post("/:id/offers/:offerId/accept", authenticateJWT, isRider, async (req,
       idempotentReplay: result.idempotentReplay,
       offer: {
         id: result.offer._id.toString(),
+        offer_id: result.offer._id.toString(),
+        order_id: result.offer.order.toString(),
         orderId: result.offer.order.toString(),
         riderId: result.offer.rider.toString(),
         status: result.offer.status,
         attemptNumber: result.offer.attemptNumber,
         respondedAt: result.offer.respondedAt,
+        ...(result.isBatch
+          ? {
+              isBatch: true,
+              batchId: result.offer.batchId,
+              batchOrderIds: (result.batchOrders || []).map((o) => o._id.toString()),
+              routeSummary: result.offer.routeSummary ?? null,
+            }
+          : {}),
       },
       order: {
         id: result.order._id.toString(),
@@ -257,6 +267,14 @@ router.get("/:id/offers", authenticateJWT, isRider, async (req, res, next) => {
           offeredAt: offer.offeredAt,
           expiresAt: offer.expiresAt,
           respondedAt: offer.respondedAt,
+          ...(offer.isBatch
+            ? {
+                isBatch: true,
+                batchId: offer.batchId,
+                batchOrderIds: (offer.batchOrders || []).map((id) => id.toString()),
+                routeSummary: offer.routeSummary ?? null,
+              }
+            : {}),
           order: offer.order
             ? {
                 id: orderId,

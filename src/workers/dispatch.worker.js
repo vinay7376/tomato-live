@@ -19,6 +19,7 @@ import {
   processDispatchJob,
   processOfferExpiryJob,
   publishPendingDispatchEvents,
+  reconcileDispatchBatches,
   reconcileMissingDispatchOutbox,
   reconcileRiderCapacity,
 } from "../services/dispatch.service.js";
@@ -91,10 +92,11 @@ async function startWorker() {
     console.error(`Job ${job?.name} (${job?.id}) failed:`, err.message);
   });
 
-  // Periodically reconcile orphaned READY orders, retry pending outbox events,
+  // Periodically reconcile stale batches, orphaned READY orders, retry pending outbox events,
   // and reclaim rider capacity leaked by hard process crashes.
   outboxTimer = setInterval(() => {
-    reconcileMissingDispatchOutbox({ limit: 25 })
+    reconcileDispatchBatches({ limit: 25 })
+      .then(() => reconcileMissingDispatchOutbox({ limit: 25 }))
       .then(() => publishPendingDispatchEvents({ limit: 25 }))
       .then(() => reconcileRiderCapacity({ limit: 50 }))
       .catch((err) => console.error("Dispatch reconciliation error:", err.message));

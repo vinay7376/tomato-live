@@ -64,6 +64,24 @@ const riderOfferSchema = new Schema(
       type: Date,
       default: null,
     },
+    // Bonus A: Coordinated two-order batching metadata (null/false for single-order offers).
+    isBatch: {
+      type: Boolean,
+      default: false,
+    },
+    batchId: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    batchOrders: {
+      type: [{ type: Schema.Types.ObjectId, ref: "Order" }],
+      default: undefined,
+    },
+    routeSummary: {
+      type: Schema.Types.Mixed,
+      default: null,
+    },
   },
   {
     timestamps: true,
@@ -95,6 +113,7 @@ riderOfferSchema.index(
 riderOfferSchema.index({ rider: 1, status: 1, createdAt: -1 });
 riderOfferSchema.index({ order: 1, rider: 1 });
 riderOfferSchema.index({ status: 1, expiresAt: 1 });
+riderOfferSchema.index({ batchId: 1 }, { sparse: true });
 
 export const RiderOffer = mongoose.models.RiderOffer || model("RiderOffer", riderOfferSchema);
 

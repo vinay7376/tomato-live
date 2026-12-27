@@ -39,6 +39,23 @@ export function getDispatchSearchRadiusKm() {
 }
 
 /**
+ * Bonus A: Returns whether two-order route batching is enabled (default: true).
+ * @returns {boolean}
+ */
+export function isOrderBatchingEnabled() {
+  return process.env.ENABLE_ORDER_BATCHING !== "false";
+}
+
+/**
+ * Bonus A: Maximum pickup-to-pickup straight-line distance (km) for batching 2 orders (default: 1.0 km).
+ * @returns {number}
+ */
+export function getBatchMaxPickupDistanceKm() {
+  const val = Number(process.env.BATCH_MAX_PICKUP_DISTANCE_KM);
+  return Number.isFinite(val) && val > 0 ? val : 1.0;
+}
+
+/**
  * Builds BullMQ-compatible Redis connection options from BULLMQ_REDIS_URL or REDIS_URL.
  * Sets `maxRetriesPerRequest: null` as required by BullMQ workers.
  * @param {string} [redisUrl]
