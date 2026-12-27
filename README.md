@@ -78,7 +78,7 @@ tomato-live/
 │   ├── utils/                  # Zod schemas, jwt.js, eta.js, webhookSignature.js
 │   ├── start-all.js            # Single-container supervisor (API + worker)
 │   └── workers/                # dispatch.worker.js
-└── tests/                      # 31 Vitest test files (171 tests)
+└── tests/                      # 32 Vitest test files (192 tests)
 ```
 
 ---
@@ -138,6 +138,11 @@ Configure these in `.env` (never commit `.env` or real secrets). See [.env.examp
 | `RIDER_SEARCH_RADIUS_KM` | `5` | No | Redis GEO candidate search radius (km) |
 | `RIDER_OFFER_TIMEOUT_SECONDS` | `30` | No | Delayed expiry window for pending rider offers |
 | `RIDER_MAX_ACTIVE_ORDERS` | `2` | No | Global cap on active orders per rider |
+| `ENABLE_ORDER_BATCHING` | `true` | No | Bonus A: enable coordinated two-order batching on compatible same-restaurant orders |
+| `BATCH_MAX_PICKUP_DISTANCE_KM` | `1.0` | No | Bonus A: maximum straight-line pickup distance (km) between batched orders |
+| `ENABLE_SURGE_ASSIGNMENT` | `true` | No | Bonus B: enable deterministic demand/supply surge balancing during dispatch |
+| `SURGE_RADIUS_KM` | `5` | No | Bonus B: radius (km) for local unassigned `READY` demand counting |
+| `SURGE_HIGH_RATIO` | `1.5` | No | Bonus B: demand-to-supply ratio threshold classified as `HIGH` surge |
 | `ETA_AVERAGE_SPEED_KMH` | `25` | No | Average speed used for straight-line approximate ETA |
 
 ---
@@ -177,8 +182,8 @@ docker compose down
 npm test
 ```
 Latest verified run with live MongoDB and Redis 7 (`tomato-live-redis-test`):
-- **Test Files:** `31 passed (31)`
-- **Tests:** `171 passed (171)` (`0` failed, `0` skipped)
+- **Test Files:** `32 passed (32)`
+- **Tests:** `192 passed (192)` (`0` failed, `0` skipped)
 
 ### Feature Status Matrix (Official Requirements)
 
@@ -194,7 +199,8 @@ Latest verified run with live MongoDB and Redis 7 (`tomato-live-redis-test`):
 | **G1** | Dispatch race & crash-recovery integration tests | **PASS** | `tests/dispatch.service.test.js` (`7/7`), `tests/dispatch.reliability.test.js` (`7/7`), `tests/phase8.integration.test.js` (`4/4`) |
 | **G2** | 200-order / 100 moving-rider simulator | **PASS** | `scripts/load-test.js`, `tests/load-test-movement.test.js` (`2/2`) — verified with `300` orders & `100` moving riders |
 | **Bonus C** | Production-safe API rate limiting (`429` + `Retry-After`) | **PASS** | `src/middleware/rateLimit.middleware.js`, `tests/rateLimit.middleware.test.js` (webhooks & eval excluded) |
-| **Bonus A/B** | Order batching, surge-aware assignment | **Not Implemented** | Deferred outside mandatory scope |
+| **Bonus A** | Two-order batching on one route | **PASS** | `src/services/dispatch.service.js`, `src/models/DispatchBatch.model.js`, `src/models/RiderOffer.model.js`, `tests/dispatch.batch.surge.test.js` (`15` batch tests; durable saga, straight-line approx route, crash recovery) |
+| **Bonus B** | Surge-aware deterministic rider assignment | **PASS** | `src/services/dispatch.service.js`, `tests/dispatch.batch.surge.test.js` (`5` surge tests; zero randomness, stable tie-breaks, no price mutation) |
 
 ### Live Production Smoke Test (`https://tomato-live-3k5z.onrender.com`)
 - **`31 / 31` live checks passed** (Phase 9.8): `/health`, `/ready` (`mongodb: up`, `redis: up`), `/openapi.json` (`3.0.3`, `18` paths), `/docs/`, security headers, CORS `403`, `POST /api/eval/actors`, register/login/`/me`/401/admin block, order server-side total, `Idempotency-Key` replay, IDOR `403`, unpaid `ACCEPTED` `409`, HMAC webhook forged rejection / valid `payment.succeeded` / replay idempotency, Redis GEO location ping, Socket.IO room join + live events (`ACCEPTED → READY → rider:location → PICKED_UP → DELIVERED`), BullMQ offer creation & accept, `/api/orders/:id/track`, and `POST /api/support/ask`.
@@ -287,7 +293,7 @@ This repository was developed with AI pair-programming assistance (architecture 
 | **Phases 4–5** | Redis GEO discovery, BullMQ worker, outbox & crash reconciliation | Live Redis 7 `GEOADD`/`GEOSEARCH` + BullMQ delayed-expiry tests |
 | **Phases 6–7** | Socket.IO tracking, HMAC raw-body webhook, `paymentEventId` fix, AI support & eval actors | Raw-body signature/replay tests, live WebSocket tests, ownership/IDOR tests |
 | **Phase 8 + G2** | Capacity release + Mongoose 9 `updatePipeline` fix, integration tests, moving-rider simulator | Real OS worker `SIGKILL` test + 300-order / 100-moving-rider simulator run |
-| **Phase 9** | Production hardening, OpenAPI `/docs`, Dockerfile/Compose, README & `ARCHITECTURE.md` | Docker build (`0` prod vulns), `31/31` Vitest (`171/171`), `31/31` live Render checks |
+| **Phase 9** | Production hardening, OpenAPI `/docs`, Dockerfile/Compose, README & `ARCHITECTURE.md` | Docker build (`0` prod vulns), `32/32` Vitest (`192/192`), `31/31` live Render checks |
 
 ---
 

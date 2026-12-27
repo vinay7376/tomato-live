@@ -158,7 +158,7 @@ Because local/single-node MongoDB may run standalone without multi-document ACID
 | `User` | Accounts (`customer`, `restaurant`, `rider`, `admin`), `password` (`select: false`) | Unique normalized `email` |
 | `Rider` | GeoJSON `currentLocation` (no fake default), `status`, `capacity`, `activeOrders` | `2dsphere` on `currentLocation`; `{ status: 1, currentLocation: "2dsphere" }` |
 | `Order` | Lifecycle state machine, `items`, server `totalAmount`, `paymentStatus`, `paymentEventId`, `dispatchStatus`, `idempotencyKey` | Unique `orderNumber`; unique partial `{ customer: 1, idempotencyKey: 1 }`; `{ status: 1 }`; `{ customer: 1, createdAt: -1 }`; `{ restaurant: 1, status: 1 }`; `{ rider: 1, status: 1 }` |
-| `RiderOffer` | Timed per-rider dispatch offers | Unique partial `{ order: 1 }` (`status: "PENDING"`); `{ rider: 1, status: 1, createdAt: -1 }`; `{ order: 1, rider: 1 }`; `{ status: 1, expiresAt: 1 }` |
+| `RiderOffer` | Timed per-rider dispatch offers (optional Bonus A batch & Bonus B surge metadata) | Unique partial `{ order: 1 }` (`status: "PENDING"`); sparse `{ batchId: 1 }`; `{ rider: 1, status: 1, createdAt: -1 }`; `{ order: 1, rider: 1 }`; `{ status: 1, expiresAt: 1 }` |
 | `DispatchOutbox` | Reliable at-least-once dispatch events | Unique `{ order: 1 }`; `{ status: 1, createdAt: 1 }` |
 | `PaymentWebhookEvent` | Idempotent webhook processing log | Unique `eventId`; stale `PROCESSING` recovery via `updatedAt` |
 
@@ -272,7 +272,27 @@ At 50,000 orders/day (~`0.58` orders/sec average, ~`5–10` orders/sec peak):
 
 ---
 
-## 19. Known Limitations & Future Improvements
+## 20. Bonus A & B: Two-Order Batching & Surge-Aware Assignment
+
+### Bonus A — Two-Order Route Batching (`ENABLE_ORDER_BATCHING=true`)
+- **Eligibility:** When a rider has `remainingCapacity >= 2` and `findCompatibleBatchPartner` finds one other unassigned, `PAID`, `READY` order from the **same restaurant** within `BATCH_MAX_PICKUP_DISTANCE_KM` (default `1.0 km`) with no active `PENDING`/`ACCEPTED` offer.
+- **Route Summary:** `buildBatchRouteSummary` orders both pickups deterministically using straight-line Haversine distance (`basis: "straight-line-approximate"`, no road routing or traffic claims).
+- **Coordination & Safety:** Creates two linked `RiderOffer` documents sharing `batchId` and `batchOrders`. The existing partial unique index `{ order: 1 }` (`status: "PENDING"`) prevents either order from being offered concurrently by another worker; if the second insert hits `11000`, the primary offer is deleted and dispatch falls back to single-order mode.
+- **All-or-Nothing Acceptance:** `acceptRiderOffer` atomically (1) reserves `2` rider capacity slots (`activeOrders + 2 <= min(capacity, maxActiveOrders)`), (2) claims both unexpired `PENDING` offers, and (3) assigns both `READY` unassigned orders. Any failure rolls back assigned orders, marks batch offers `EXPIRED`, and calls `releaseRiderCapacity(riderId, { count: 2 })`.
+- **Expiry:** `processOfferExpiryJob` expires all sibling `PENDING` offers sharing `batchId` before retrying dispatch.
+- **Idempotent Replay:** Re-accepting an already-`ACCEPTED` batch offer returns `200 { idempotentReplay: true, isBatch: true, batchOrders }` without incrementing capacity.
+
+### Bonus B — Surge-Aware Deterministic Assignment (`ENABLE_SURGE_ASSIGNMENT=true`)
+- **Demand vs. Supply:** `computeLocalSurgeMetrics` counts actual unassigned `PAID` + `READY` orders in MongoDB within `SURGE_RADIUS_KM` (default `5 km`) divided by `eligibleCandidates.length`:
+  - `NEUTRAL` (`ratio < 1.0`): Preserves exact nearest-rider order (`NEAREST_ELIGIBLE`).
+  - `ELEVATED` (`1.0 <= ratio < SURGE_HIGH_RATIO`) / `HIGH` (`ratio >= SURGE_HIGH_RATIO`, default `1.5`): Activates deterministic balancing (`SURGE_ELEVATED_BALANCED` / `SURGE_HIGH_BALANCED`).
+- **Deterministic Score:** `distanceKm + activeOrders * 0.6 + stalenessFactor * 0.35 - Math.min(remainingCapacity - 1, 2) * 0.25`.
+- **Stable Tie-Breakers:** `candidateScore` → `distanceKm` → `activeOrders` → `riderId`. Zero randomness; never mutates customer `total`/`totalAmount`.
+- **Observability:** Persists `surgeMetadata` (`surgeRatio`, `surgeLevel`, `localDemand`, `localSupply`, `distanceKm`, `activeOrders`, `remainingCapacity`, `candidateScore`, `selectionReason`) on created `RiderOffer` documents and exposes it on `GET /api/riders/:id/offers`.
+
+---
+
+## 21. Known Limitations & Future Improvements
 
 - ETA is straight-line (Haversine), not road-network routing or live traffic.
 - AI support is deterministic tool-based (no external LLM natural-language generation).
